@@ -3,20 +3,31 @@ import sys
 
 from ..controller.controller import Tor
 
-if sys.platform == 'win32':
-    from ctypes import *
-    from ctypes.wintypes import *
+if sys.platform == "win32":
+    from ctypes import (
+        POINTER,
+        Structure,
+        Union,
+        byref,
+        c_ulong,
+        create_unicode_buffer,
+        sizeof,
+        windll,
+    )
+    from ctypes.wintypes import BOOL, DWORD, FILETIME, LPVOID, WCHAR
 
     LPWSTR = POINTER(WCHAR)
     HINTERNET = LPVOID
 
+    INTERNET_PER_CONN_FLAGS = 1
     INTERNET_PER_CONN_PROXY_SERVER = 2
+    INTERNET_PER_CONN_PROXY_BYPASS = 3
     INTERNET_OPTION_REFRESH = 37
     INTERNET_OPTION_SETTINGS_CHANGED = 39
     INTERNET_OPTION_PER_CONNECTION_OPTION = 75
-    INTERNET_PER_CONN_PROXY_BYPASS = 3
-    INTERNET_PER_CONN_FLAGS = 1
 
+    PROXY_TYPE_DIRECT = 1
+    PROXY_TYPE_PROXY = 2
 
     class INTERNET_PER_CONN_OPTION(Structure):
         class Value(Union):
@@ -31,7 +42,6 @@ if sys.platform == 'win32':
             ("Value", Value),
         ]
 
-
     class INTERNET_PER_CONN_OPTION_LIST(Structure):
         _fields_ = [
             ("dwSize", DWORD),
@@ -42,31 +52,40 @@ if sys.platform == 'win32':
         ]
 
 
-def set_windows_system_proxy(ip, port, enabled=True):
+def set_windows_system_proxy(ip: str, socks_port: int, enabled: bool = True, http_port: int = None):
+    if sys.platform != "win32":
+        return True
+
     if enabled:
-        setting = create_unicode_buffer("socks=" + ip + ":" + str(port))
+        if http_port:
+            proxy_str = f"http={ip}:{http_port};https={ip}:{http_port};socks={ip}:{socks_port}"
+        else:
+            proxy_str = f"socks={ip}:{socks_port}"
+        setting = create_unicode_buffer(proxy_str)
+        bypass = create_unicode_buffer("<local>;localhost;127.*;10.*;172.16.*;192.168.*")
+        flag_val = PROXY_TYPE_PROXY
     else:
         setting = create_unicode_buffer("")
+        bypass = create_unicode_buffer("")
+        flag_val = PROXY_TYPE_DIRECT
 
     InternetSetOption = windll.wininet.InternetSetOptionW
     InternetSetOption.argtypes = [HINTERNET, DWORD, LPVOID, DWORD]
     InternetSetOption.restype = BOOL
 
-    List = INTERNET_PER_CONN_OPTION_LIST()
     Option = (INTERNET_PER_CONN_OPTION * 3)()
     nSize = c_ulong(sizeof(INTERNET_PER_CONN_OPTION_LIST))
 
     Option[0].dwOption = INTERNET_PER_CONN_FLAGS
-    Option[0].Value.dwValue = 2 if enabled else 1  # PROXY_TYPE_DIRECT Or
+    Option[0].Value.dwValue = flag_val
+
     Option[1].dwOption = INTERNET_PER_CONN_PROXY_SERVER
     Option[1].Value.pszValue = setting
-    Option[2].dwOption = INTERNET_PER_CONN_PROXY_BYPASS
-    Option[2].Value.pszValue = create_unicode_buffer(
-        ""
-        if not enabled
-        else "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;172.32.*;192.168.*"
-    )
 
+    Option[2].dwOption = INTERNET_PER_CONN_PROXY_BYPASS
+    Option[2].Value.pszValue = bypass
+
+    List = INTERNET_PER_CONN_OPTION_LIST()
     List.dwSize = sizeof(INTERNET_PER_CONN_OPTION_LIST)
     List.pszConnection = None
     List.dwOptionCount = 3
@@ -81,17 +100,29 @@ def set_windows_system_proxy(ip, port, enabled=True):
 
 
 def set_system_proxy(tor: Tor, enabled: bool):
-    if not enabled:
-        os.environ['HTTP_PROXY'] = ""
-        os.environ['HTTPS_PROXY'] = ""
-        os.environ['SOCKS_PROXY'] = ""
-        if sys.platform == 'win32':
-            return set_windows_system_proxy("", 0, False)
-    else:
-        os.environ['HTTP_PROXY'] = f'127.0.0.1:{tor.http_tunnel_port}'
-        os.environ['HTTPS_PROXY'] = f'127.0.0.1:{tor.http_tunnel_port}'
-        os.environ['SOCKS_PROXY'] = f'127.0.0.1:{tor.port}'
+    """
+    Sets or clears system proxy settings (Windows Internet Options & Environment Variables).
+    """
+    env_keys = [
+        "HTTP_PROXY", "HTTPS_PROXY", "SOCKS_PROXY", "ALL_PROXY",
+        "http_proxy", "https_proxy", "socks_proxy", "all_proxy",
+    ]
 
-        if sys.platform == 'win32':
-            return set_windows_system_proxy("127.0.0.1", tor.port, True)
-    return True
+    if not enabled:
+        for k in env_keys:
+            os.environ.pop(k, None)
+        if sys.platform == "win32":
+            return set_windows_system_proxy("", 0, enabled=False)
+        return True
+    else:
+        http_p = getattr(tor, "http_tunnel_port", 10083)
+        socks_p = getattr(tor, "port", 10080)
+
+        os.environ["HTTP_PROXY"] = f"http://127.0.0.1:{http_p}"
+        os.environ["HTTPS_PROXY"] = f"http://127.0.0.1:{http_p}"
+        os.environ["SOCKS_PROXY"] = f"socks5://127.0.0.1:{socks_p}"
+        os.environ["ALL_PROXY"] = f"socks5://127.0.0.1:{socks_p}"
+
+        if sys.platform == "win32":
+            return set_windows_system_proxy("127.0.0.1", socks_p, enabled=True, http_port=http_p)
+        return True
