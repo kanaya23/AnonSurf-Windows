@@ -123,3 +123,12 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+
+# AnonSurf Electron & Local Agent State
+journal.md
+node_modules/
+dist/
+release/
+anonsurf-data/
+*.log
+.tmp/

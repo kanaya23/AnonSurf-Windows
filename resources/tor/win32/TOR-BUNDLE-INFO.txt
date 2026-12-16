@@ -1,0 +1,12 @@
+Tor Expert Bundle Info
+=======================
+Bundle Version: 16.0.4
+Tor Version: 0.4.9.18 (git-5c3821948ec0b73c)
+Architecture: windows-x86_64
+Source URL: https://dist.torproject.org/torbrowser/16.0.4/tor-expert-bundle-windows-x86_64-16.0.4.tar.gz
+Contents:
+- tor.exe
+- tor-gencert.exe
+- pluggable_transports/ (lyrebird.exe, conjure-client.exe, pt_config.json)
+- geoip
+- geoip6
