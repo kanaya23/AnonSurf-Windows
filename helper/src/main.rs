@@ -106,6 +106,7 @@ struct HelperState {
     wfp_session: Option<WfpSession>,
     policy: TunnelPolicy,
     split_cfg: Arc<RwLock<SplitTunnelConfig>>,
+    allow_tailscale: Arc<AtomicBool>,
     counters: Arc<AtomicCounters>,
     kill_switch_engaged: Arc<AtomicBool>,
     captive_portal_bypass: bool,
@@ -128,6 +129,7 @@ impl HelperState {
                 split_tunnel: SplitTunnelConfig::default(),
             },
             split_cfg: Arc::new(RwLock::new(SplitTunnelConfig::default())),
+            allow_tailscale: Arc::new(AtomicBool::new(true)),
             counters: Arc::new(AtomicCounters::default()),
             kill_switch_engaged: Arc::new(AtomicBool::new(false)),
             captive_portal_bypass: false,
@@ -190,6 +192,8 @@ impl HelperState {
             HelperCommand::StartTunnel { params } => {
                 self.policy = params.policy.clone();
                 *self.split_cfg.write().unwrap() = params.policy.split_tunnel.clone();
+                self.allow_tailscale
+                    .store(params.policy.allow_tailscale, Ordering::SeqCst);
                 self.kill_switch_engaged.store(false, Ordering::SeqCst);
                 self.captive_portal_bypass = false;
                 self.tor_pid.store(params.tor_pid, Ordering::SeqCst);
@@ -201,6 +205,7 @@ impl HelperState {
                         params.tor_dns_port,
                         self.phys_if.clone(),
                         self.split_cfg.clone(),
+                        self.allow_tailscale.clone(),
                         self.kill_switch_engaged.clone(),
                         self.counters.clone(),
                         self.runtime.handle().clone(),
@@ -237,6 +242,8 @@ impl HelperState {
             HelperCommand::UpdatePolicy { policy } => {
                 self.policy = policy.clone();
                 *self.split_cfg.write().unwrap() = policy.split_tunnel.clone();
+                self.allow_tailscale
+                    .store(policy.allow_tailscale, Ordering::SeqCst);
                 if let Some(wfp) = self.wfp_session.as_mut() {
                     wfp.apply_policy(&self.policy, self.captive_portal_bypass)?;
                 }

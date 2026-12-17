@@ -42,6 +42,23 @@ function Send-PipeRpc {
     return $reply
 }
 
+function Invoke-NativeCmd {
+    param([scriptblock]$Command)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = (& $Command 2>&1 | Out-String).Trim()
+        return @{
+            ExitCode = $LASTEXITCODE
+            Output = $out
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+$drillPassed = $false
+
 try {
     Write-Host "=== AnonSurf Elevated Wintun + WFP + Kill-Switch Drill (Dead-man timer: ${AutoRevertSeconds}s) ==="
     $helperProc = Start-Process -FilePath $helperExe -ArgumentList "--pipe $pipeName --token $token --parent-pid $PID --auto-revert-seconds $AutoRevertSeconds" -WindowStyle Hidden -PassThru
@@ -60,8 +77,10 @@ try {
 
     $torrcPath = Join-Path $tmpState "torrc"
     $torLogPath = Join-Path $tmpState "tor.log"
+    $torStdout = Join-Path $tmpState "tor-stdout.log"
+    $torStderr = Join-Path $tmpState "tor-stderr.log"
     $cleanState = $tmpState.Replace("\", "/")
-@"
+    $torrcContent = @"
 SocksPort 127.0.0.1:19480
 ControlPort 127.0.0.1:19481
 DNSPort 127.0.0.1:19482
@@ -76,12 +95,13 @@ Socks5ProxyPassword $upPass
 GeoIPFile "$geoip"
 GeoIPv6File "$geoip6"
 Log notice file "$($torLogPath.Replace('\','/'))"
-"@ | Set-Content $torrcPath -Encoding UTF8
+"@
+    [System.IO.File]::WriteAllText($torrcPath, $torrcContent, (New-Object System.Text.UTF8Encoding($false)))
 
-    $torProc = Start-Process -FilePath $torExe -ArgumentList "-f `"$torrcPath`"" -WindowStyle Hidden -PassThru
+    $torProc = Start-Process -FilePath $torExe -ArgumentList "-f `"$torrcPath`"" -WindowStyle Hidden -RedirectStandardOutput $torStdout -RedirectStandardError $torStderr -PassThru
     $deadline = (Get-Date).AddSeconds(60)
     while ((Get-Date) -lt $deadline) {
-        if ($torProc.HasExited) { throw "tor.exe exited prematurely" }
+        if ($torProc.HasExited) { throw "tor.exe exited prematurely (code $($torProc.ExitCode))" }
         if ((Test-Path $torLogPath) -and (Select-String -Path $torLogPath -Pattern "Bootstrapped 100%" -Quiet)) { break }
         Start-Sleep -Milliseconds 300
     }
@@ -106,24 +126,60 @@ Log notice file "$($torLogPath.Replace('\','/'))"
     Write-Host "[3/6] Wintun + WFP Kill Switch engaged!"
 
     Write-Host "[4/6] Testing non-proxy curl.exe & hardcoded 8.8.8.8 DNS hijack..."
-    $curlOut = & curl.exe --noproxy "*" -s --max-time 20 https://check.torproject.org/api/ip
-    Write-Host "  curl.exe --noproxy '*' -> $curlOut"
-    $dnsOut = & nslookup example.com 8.8.8.8 2>&1 | Out-String
-    Write-Host "  nslookup example.com 8.8.8.8 -> resolved cleanly over Tor DNSPort"
+    $curlRes = Invoke-NativeCmd { & curl.exe --noproxy "*" -s --max-time 25 https://check.torproject.org/api/ip }
+    Write-Host "  curl.exe --noproxy '*' (exit=$($curlRes.ExitCode)) -> $($curlRes.Output)"
+    if ($curlRes.ExitCode -ne 0 -or $curlRes.Output -notmatch '"IsTor"\s*:\s*true') {
+        throw "Non-proxy curl did not verify IsTor=true (exit=$($curlRes.ExitCode), out=$($curlRes.Output))"
+    }
+
+    $dnsRes = Invoke-NativeCmd { & nslookup example.com 8.8.8.8 }
+    Write-Host "  nslookup example.com 8.8.8.8 (exit=$($dnsRes.ExitCode))"
+    if ($dnsRes.ExitCode -ne 0) {
+        throw "Hardcoded 8.8.8.8 nslookup failed: $($dnsRes.Output)"
+    }
+
+    $st4 = Send-PipeRpc -Writer $writer -Reader $reader -Id 4 -Body @{ cmd = "get_status" }
+    $lc4 = $st4.status.leakCounters
+    Write-Host "  Helper counters: dnsIntercepted=$($lc4.dnsIntercepted) tcpTorStreams=$($lc4.tcpTorStreams) udpDropped=$($lc4.udpDropped) ipv6Blocked=$($lc4.ipv6Blocked)"
+    if ($lc4.dnsIntercepted -le 0 -or $lc4.tcpTorStreams -le 0) {
+        throw "Expected dnsIntercepted > 0 and tcpTorStreams > 0 after curl + nslookup"
+    }
 
     Write-Host "[5/6] Kill-switch drill: terminating tor.exe..."
     Stop-Process -Id $torProc.Id -Force
     Start-Sleep -Seconds 2
-    $ksExit = & curl.exe --noproxy "*" -s --max-time 5 https://1.1.1.1 2>&1
-    Write-Host "  curl after tor.exe kill exited with $LASTEXITCODE (expected non-zero fail-closed!)"
+    $st5 = Send-PipeRpc -Writer $writer -Reader $reader -Id 5 -Body @{ cmd = "get_status" }
+    Write-Host "  killSwitchEngaged=$($st5.status.killSwitchEngaged)"
+    if (-not $st5.status.killSwitchEngaged) {
+        throw "Expected killSwitchEngaged=true after terminating tor.exe"
+    }
+    $ksRes = Invoke-NativeCmd { & curl.exe --noproxy "*" -s --max-time 5 https://1.1.1.1 }
+    Write-Host "  curl after tor.exe kill exited with $($ksRes.ExitCode) (expected non-zero fail-closed)"
+    if ($ksRes.ExitCode -eq 0) {
+        throw "Kill switch failed open: curl succeeded after tor.exe died"
+    }
 
-    $null = Send-PipeRpc -Writer $writer -Reader $reader -Id 4 -Body @{ cmd = "shutdown" }
+    $null = Send-PipeRpc -Writer $writer -Reader $reader -Id 6 -Body @{ cmd = "shutdown" }
     Write-Host "[6/6] Helper shut down cleanly; verifying post-disconnect cleanup..."
+    $drillPassed = $true
+} catch {
+    Write-Host "ERROR: $_" -ForegroundColor Red
+    foreach ($logFile in @((Join-Path $tmpState "tor.log"), (Join-Path $tmpState "tor-stderr.log"), (Join-Path $tmpState "tor-stdout.log"))) {
+        if (Test-Path $logFile) {
+            Write-Host "--- Tail of $(Split-Path -Leaf $logFile) ---" -ForegroundColor Yellow
+            Get-Content $logFile -Tail 15 | ForEach-Object { Write-Host "  $_" }
+        }
+    }
 } finally {
     if ($pipeClient) { $pipeClient.Dispose() }
     if ($torProc -and -not $torProc.HasExited) { Stop-Process -Id $torProc.Id -Force -ErrorAction SilentlyContinue }
     if ($helperProc -and -not $helperProc.HasExited) { Stop-Process -Id $helperProc.Id -Force -ErrorAction SilentlyContinue }
     & powershell -NoProfile -ExecutionPolicy Bypass -File $resetScript
     Remove-Item $tmpState -Recurse -Force -ErrorAction SilentlyContinue
+    if ($drillPassed) {
+        Write-Host "Drill PASSED" -ForegroundColor Green
+    } else {
+        Write-Host "Drill FAILED" -ForegroundColor Red
+    }
     Read-Host "Drill complete. Press Enter to close"
 }

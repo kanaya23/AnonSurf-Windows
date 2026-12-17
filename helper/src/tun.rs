@@ -23,7 +23,9 @@ use windows_sys::Win32::Networking::WinSock::{AF_INET, IpPrefixOriginManual, IpS
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use crate::dns::{build_ipv4_udp_reply, forward_dns_query, parse_ipv4_udp};
-use crate::process::{decide_route, resolve_process_by_tcp_port, RouteAction};
+use crate::process::{
+    decide_route, normalize_app_name, resolve_process_by_tcp_port, RouteAction,
+};
 use crate::protocol::{LeakCounters, SplitTunnelConfig};
 use crate::uplink::connect_direct_via_physical;
 
@@ -196,7 +198,38 @@ struct FlowRelay {
     handle: SocketHandle,
     to_upstream: mpsc::Sender<Vec<u8>>,
     from_upstream: mpsc::Receiver<Vec<u8>>,
+    pending_rx: Option<Vec<u8>>,
+    pending_tx: Vec<u8>,
+    pending_tx_off: usize,
     upstream_closed: bool,
+    half_closed: bool,
+}
+
+fn is_tailscale_process(app_name: Option<&str>) -> bool {
+    app_name
+        .map(normalize_app_name)
+        .map(|name| name == "tailscaled.exe" || name == "tailscale-ipn.exe")
+        .unwrap_or(false)
+}
+
+fn flush_pending_tx<F>(pending_tx: &mut Vec<u8>, pending_tx_off: &mut usize, mut write_fn: F) -> bool
+where
+    F: FnMut(&[u8]) -> Option<usize>,
+{
+    while *pending_tx_off < pending_tx.len() {
+        let Some(written) = write_fn(&pending_tx[*pending_tx_off..]) else {
+            return false;
+        };
+        if written == 0 {
+            return false;
+        }
+        *pending_tx_off += written;
+    }
+    if *pending_tx_off >= pending_tx.len() {
+        pending_tx.clear();
+        *pending_tx_off = 0;
+    }
+    true
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -250,6 +283,7 @@ pub fn start_wintun_tunnel(
     tor_dns_port: u16,
     phys_if: Arc<AtomicU32>,
     split_cfg: Arc<RwLock<SplitTunnelConfig>>,
+    allow_tailscale: Arc<AtomicBool>,
     kill_switch_engaged: Arc<AtomicBool>,
     counters: Arc<AtomicCounters>,
     tokio_handle: tokio::runtime::Handle,
@@ -365,6 +399,7 @@ pub fn start_wintun_tunnel(
             tor_socks_port,
             phys_if,
             split_cfg,
+            allow_tailscale,
             kill_switch_engaged,
             counters,
             tokio_handle,
@@ -385,6 +420,7 @@ fn run_smoltcp_loop(
     tor_socks_port: u16,
     phys_if: Arc<AtomicU32>,
     split_cfg: Arc<RwLock<SplitTunnelConfig>>,
+    allow_tailscale: Arc<AtomicBool>,
     kill_switch_engaged: Arc<AtomicBool>,
     counters: Arc<AtomicCounters>,
     tokio_handle: tokio::runtime::Handle,
@@ -409,10 +445,17 @@ fn run_smoltcp_loop(
             if let Some((key, is_syn)) = inspect_tcp_packet(&pkt) {
                 if is_syn && !flows.contains_key(&key) {
                     let app = resolve_process_by_tcp_port(Ipv4Addr::from(key.src_ip), key.src_port);
-                    let decision = {
+                    let mut decision = {
                         let cfg = split_cfg.read().unwrap();
                         decide_route(app.as_deref(), &cfg)
                     };
+                    if allow_tailscale.load(Ordering::Relaxed) && is_tailscale_process(app.as_deref()) {
+                        let norm = app
+                            .as_deref()
+                            .map(normalize_app_name)
+                            .unwrap_or_else(|| "tailscaled.exe".to_string());
+                        decision = RouteAction::DirectPhysical(norm);
+                    }
 
                     if matches!(decision, RouteAction::TorIsolated(_))
                         && kill_switch_engaged.load(Ordering::Relaxed)
@@ -460,7 +503,11 @@ fn run_smoltcp_loop(
                                 handle,
                                 to_upstream: to_up_tx,
                                 from_upstream: from_up_rx,
+                                pending_rx: None,
+                                pending_tx: Vec::new(),
+                                pending_tx_off: 0,
                                 upstream_closed: false,
+                                half_closed: false,
                             },
                         );
                     }
@@ -478,40 +525,73 @@ fn run_smoltcp_loop(
         for (key, flow) in flows.iter_mut() {
             let sock = sockets.get_mut::<tcp::Socket>(flow.handle);
 
-            // smoltcp -> upstream
-            if sock.can_recv() {
+            // smoltcp -> upstream (apply TCP backpressure via pending_rx instead of aborting on Full)
+            if let Some(pending) = flow.pending_rx.take() {
+                match flow.to_upstream.try_send(pending) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(buf)) => {
+                        flow.pending_rx = Some(buf);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        sock.abort();
+                    }
+                }
+            }
+            if flow.pending_rx.is_none() && sock.can_recv() {
                 let mut tmp = Vec::new();
                 let _ = sock.recv(|buf| {
                     tmp.extend_from_slice(buf);
                     (buf.len(), ())
                 });
-                if !tmp.is_empty() && flow.to_upstream.try_send(tmp).is_err() {
-                    sock.abort();
-                }
-            }
-
-            // upstream -> smoltcp
-            while sock.can_send() {
-                match flow.from_upstream.try_recv() {
-                    Ok(chunk) => {
-                        if let Ok(written) = sock.send_slice(&chunk) {
-                            if written < chunk.len() {
-                                break;
-                            }
+                if !tmp.is_empty() {
+                    match flow.to_upstream.try_send(tmp) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(buf)) => {
+                            flow.pending_rx = Some(buf);
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            sock.abort();
                         }
                     }
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        flow.upstream_closed = true;
-                        sock.close();
-                        break;
-                    }
-                    Err(mpsc::error::TryRecvError::Empty) => break,
                 }
             }
 
-            if sock.state() == tcp::State::Closed
-                || (flow.upstream_closed && !sock.may_send())
+            // upstream -> smoltcp (preserve unsent remainder across partial send_slice writes)
+            while sock.can_send() {
+                if flow.pending_tx_off >= flow.pending_tx.len() {
+                    flow.pending_tx.clear();
+                    flow.pending_tx_off = 0;
+                    match flow.from_upstream.try_recv() {
+                        Ok(chunk) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            flow.pending_tx = chunk;
+                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            flow.upstream_closed = true;
+                            break;
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                    }
+                }
+
+                if !flush_pending_tx(&mut flow.pending_tx, &mut flow.pending_tx_off, |slice| {
+                    sock.send_slice(slice).ok()
+                }) {
+                    break;
+                }
+            }
+
+            if flow.upstream_closed
+                && flow.pending_tx_off >= flow.pending_tx.len()
+                && !flow.half_closed
             {
+                sock.close();
+                flow.half_closed = true;
+            }
+
+            if sock.state() == tcp::State::Closed {
                 dead_keys.push(*key);
             }
         }
@@ -597,9 +677,33 @@ async fn relay_via_tor_socks5(
     if stream.write_all(&req).await.is_err() {
         return;
     }
-    let mut conn_rep = [0u8; 10];
-    if stream.read_exact(&mut conn_rep).await.is_err() || conn_rep[1] != 0x00 {
+    let mut conn_hdr = [0u8; 4];
+    if stream.read_exact(&mut conn_hdr).await.is_err() || conn_hdr[1] != 0x00 {
         return;
+    }
+    match conn_hdr[3] {
+        0x01 => {
+            let mut rest = [0u8; 6];
+            if stream.read_exact(&mut rest).await.is_err() {
+                return;
+            }
+        }
+        0x03 => {
+            let Ok(dlen) = stream.read_u8().await else {
+                return;
+            };
+            let mut rest = vec![0u8; dlen as usize + 2];
+            if stream.read_exact(&mut rest).await.is_err() {
+                return;
+            }
+        }
+        0x04 => {
+            let mut rest = [0u8; 18];
+            if stream.read_exact(&mut rest).await.is_err() {
+                return;
+            }
+        }
+        _ => return,
     }
 
     pump_stream(stream, &mut to_up_rx, &from_up_tx).await;
@@ -665,14 +769,14 @@ fn configure_wintun_network(luid: NET_LUID_LH) -> Result<(), String> {
     ip_row.DadState = 4; // IpDadStatePreferred
 
     let rc = unsafe { CreateUnicastIpAddressEntry(&ip_row) };
-    if rc != NO_ERROR && rc != 0x80071392 /* ERROR_OBJECT_ALREADY_EXISTS */ {
+    if rc != NO_ERROR && rc != 5010 /* ERROR_OBJECT_ALREADY_EXISTS */ && rc != 0x80071392 {
         return Err(format!("CreateUnicastIpAddressEntry failed: 0x{rc:08x}"));
     }
 
-    // 2. Add split default routes (0.0.0.0/1, 128.0.0.0/1) and .onion Automap range (10.192.0.0/10)
-    add_v4_route(luid, [0, 0, 0, 0], 1, [10, 66, 0, 1], 5)?;
-    add_v4_route(luid, [128, 0, 0, 0], 1, [10, 66, 0, 1], 5)?;
-    add_v4_route(luid, [10, 192, 0, 0], 10, [10, 66, 0, 1], 5)?;
+    // 2. Add on-link split default routes (0.0.0.0/1, 128.0.0.0/1) and .onion Automap range (10.192.0.0/10)
+    add_v4_route(luid, [0, 0, 0, 0], 1, [0, 0, 0, 0], 5)?;
+    add_v4_route(luid, [128, 0, 0, 0], 1, [0, 0, 0, 0], 5)?;
+    add_v4_route(luid, [10, 192, 0, 0], 10, [0, 0, 0, 0], 5)?;
 
     // 3. Configure Wintun DNS server to 10.66.0.1
     let _ = Command::new("netsh")
@@ -711,7 +815,7 @@ fn add_v4_route(
     row.Metric = metric;
 
     let rc = unsafe { CreateIpForwardEntry2(&row) };
-    if rc != NO_ERROR && rc != 0x80071392 {
+    if rc != NO_ERROR && rc != 5010 && rc != 0x80071392 {
         return Err(format!("CreateIpForwardEntry2 failed: 0x{rc:08x}"));
     }
     Ok(())
@@ -719,4 +823,48 @@ fn add_v4_route(
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifies_tailscale_binaries_case_insensitively() {
+        assert!(is_tailscale_process(Some("C:\\Program Files\\Tailscale\\tailscaled.exe")));
+        assert!(is_tailscale_process(Some("Tailscale-IPN.exe")));
+        assert!(!is_tailscale_process(Some("curl.exe")));
+        assert!(!is_tailscale_process(None));
+    }
+
+    #[test]
+    fn flushes_partial_tx_chunks_without_data_loss() {
+        let mut pending = b"hello world!".to_vec();
+        let mut off = 0;
+        let mut sent = Vec::new();
+
+        // Simulate partial socket send capacity of 5 bytes at a time until drained
+        assert!(flush_pending_tx(&mut pending, &mut off, |slice| {
+            let take = slice.len().min(5);
+            sent.extend_from_slice(&slice[..take]);
+            Some(take)
+        }));
+        assert_eq!(&sent, b"hello world!");
+        assert!(pending.is_empty());
+        assert_eq!(off, 0);
+
+        let mut pending2 = b"abcdef".to_vec();
+        let mut off2 = 0;
+        let mut calls = 0;
+        let ok = flush_pending_tx(&mut pending2, &mut off2, |_slice| {
+            calls += 1;
+            if calls == 1 {
+                Some(2)
+            } else {
+                Some(0)
+            }
+        });
+        assert!(!ok);
+        assert_eq!(&pending2[off2..], b"cdef");
+    }
 }

@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-17T01:16:56.321Z",
+  "generatedAt": "2026-12-17T01:25:58.226Z",
   "files": {
     "tor/win32/tor.exe": {
       "sha256": "67a4e82af0ff88e04d0cda06d185ce9f140001f182d485295f6e0442925abf43",
@@ -14,8 +14,8 @@
       "size": 427552
     },
     "helper/win32/anonsurf-helper.exe": {
-      "sha256": "7ae2bbdd714d7705b42086ae45543d6105bcdb178fba8d01cbf2f58e254f2b5c",
-      "size": 986112
+      "sha256": "b56a702085a298982a791a1a2e503265b40fe31cb4a1ccf2dd46e0934d1ed222",
+      "size": 991232
     }
   }
 }
