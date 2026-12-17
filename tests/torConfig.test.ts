@@ -27,6 +27,8 @@ describe("buildTorrc", () => {
     expect(torrc).toContain('DataDirectory "C:/Users/Test/anonsurf-data/tor-state"');
     expect(torrc).toContain("CookieAuthentication 1");
     expect(torrc).toContain("AvoidDiskWrites 1");
+    expect(torrc).not.toContain("NewCircuitPeriod 15");
+    expect(torrc).not.toContain("EnforceDistinctSubnets 0");
   });
 
   it("includes GeoIPFile and GeoIPv6File only when files exist on disk", () => {

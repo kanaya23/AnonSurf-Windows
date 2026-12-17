@@ -8,6 +8,7 @@ Standalone portable Windows desktop application that routes system HTTP, HTTPS, 
 - **Modern Tor Runtime**: Bundles the official 64-bit Tor Expert Bundle (`16.0.4`, Tor `0.4.9.18`) with GeoIP databases and `lyrebird` pluggable transports (`obfs4` / `webtunnel` bridges).
 - **Crash-Safe System Proxy Management**: Captures the previous Windows `Internet Settings` snapshot (`ProxyEnable`, `ProxyServer`, `ProxyOverride`, `AutoConfigURL`) into `proxy-backup.json` before applying Tor, restores it cleanly on exit, and recovers automatically on next launch if an unclean shutdown occurred.
 - **ControlPort Telemetry & Identity Rotation**: Live bootstrap progress, verified exit IP and country lookup through Tor's HTTP tunnel, circuit inspection, `SIGNAL NEWNYM` rotation with cooldown tracking, and optional auto-rotation (`Off`, `10m`, `30m`).
+- **Live Exit Region Locking**: Selecting an Exit Region applies live without reconnecting (`SETCONF ExitNodes` + closing prior circuits) and locks all sites and circuits to the chosen country; in Automatic mode, Tor may use different exit relays per destination for cross-site unlinkability.
 - **Material You Interface**: Light, Dark, and System themes across four tonal color palettes (`Teal`, `Indigo`, `Terracotta`, `Plum`), system tray integration, and keyboard-accessible controls.
 
 ## Running the Portable Build

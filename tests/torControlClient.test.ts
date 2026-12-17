@@ -23,6 +23,7 @@ describe("TorControlClient", () => {
     cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
     let activeSocket: net.Socket | null = null;
+    const recordedCmds: string[] = [];
     const server = net.createServer((sock) => {
       activeSocket = sock;
       let buf = "";
@@ -62,6 +63,9 @@ describe("TorControlClient", () => {
             sock.write("250 OK\r\n");
           } else if (cmd === "SIGNAL SHUTDOWN") {
             sock.write("250 OK\r\n");
+          } else if (cmd.startsWith("SETCONF ") || cmd.startsWith("RESETCONF ") || cmd.startsWith("CLOSECIRCUIT ")) {
+            recordedCmds.push(cmd);
+            sock.write("250 OK\r\n");
           } else {
             sock.write("510 Unrecognized command\r\n");
           }
@@ -100,6 +104,16 @@ describe("TorControlClient", () => {
 
     const cc = await client.getCountryForIp("185.220.101.42");
     expect(cc).toBe("de");
+
+    await client.setExitCountry("de");
+    await client.setExitCountry("");
+    const closedCount = await client.closeBuiltCircuits();
+    expect(closedCount).toBe(1);
+    expect(recordedCmds).toEqual([
+      "SETCONF ExitNodes={de} StrictNodes=1",
+      "RESETCONF ExitNodes StrictNodes",
+      "CLOSECIRCUIT 7",
+    ]);
 
     await expect(client.newNym()).resolves.toBeUndefined();
     await expect(client.shutdown()).resolves.toBeUndefined();

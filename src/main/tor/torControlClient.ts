@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import { CircuitInfo } from "../../shared/types";
+import { validateCountryCode } from "../../shared/validation";
 
 interface PendingCommand {
   resolve: (lines: string[]) => void;
@@ -241,7 +242,7 @@ export class TorControlClient extends EventEmitter {
     return null;
   }
 
-  async getCircuits(): Promise<CircuitInfo[]> {
+  async getCircuits(limit = 8): Promise<CircuitInfo[]> {
     const lines = await this.sendCommand("GETINFO circuit-status");
     const circuits: CircuitInfo[] = [];
     for (const line of lines) {
@@ -266,7 +267,30 @@ export class TorControlClient extends EventEmitter {
         circuits.push({ id, status, relays });
       }
     }
-    return circuits.slice(0, 8);
+    return limit > 0 ? circuits.slice(0, limit) : circuits;
+  }
+
+  async setExitCountry(countryCode: string): Promise<void> {
+    const code = validateCountryCode(countryCode);
+    if (code) {
+      await this.sendCommand(`SETCONF ExitNodes={${code}} StrictNodes=1`);
+    } else {
+      await this.sendCommand("RESETCONF ExitNodes StrictNodes");
+    }
+  }
+
+  async closeBuiltCircuits(): Promise<number> {
+    const circuits = await this.getCircuits(0);
+    let closedCount = 0;
+    for (const circuit of circuits) {
+      try {
+        await this.sendCommand(`CLOSECIRCUIT ${circuit.id}`);
+        closedCount += 1;
+      } catch {
+        // Circuit may have closed naturally before CLOSECIRCUIT arrived
+      }
+    }
+    return closedCount;
   }
 
   close(): void {

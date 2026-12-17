@@ -9,6 +9,7 @@ const SIMULATED_EXITS: Array<{ ip: string; cc: string }> = [
   { ip: "199.249.230.105", cc: "us" },
   { ip: "51.158.147.82", cc: "fr" },
   { ip: "185.100.87.202", cc: "nl" },
+  { ip: "192.42.116.198", cc: "ch" },
 ];
 
 export class DryRunTorController extends EventEmitter implements TorControllerLike {
@@ -65,6 +66,7 @@ export class DryRunTorController extends EventEmitter implements TorControllerLi
 
 export class DryRunTorControlClient extends EventEmitter implements TorControlLike {
   private exitIdx = 0;
+  private forcedCountry = "";
   private bwTimer: NodeJS.Timeout | null = null;
 
   async connect(): Promise<void> {}
@@ -95,11 +97,11 @@ export class DryRunTorControlClient extends EventEmitter implements TorControlLi
 
   async getCountryForIp(ip: string): Promise<string | null> {
     const found = SIMULATED_EXITS.find((e) => e.ip === ip);
-    return found ? found.cc : "de";
+    return found ? found.cc : (this.forcedCountry || "de");
   }
 
   async getCircuits(): Promise<CircuitInfo[]> {
-    const exit = SIMULATED_EXITS[this.exitIdx];
+    const exit = this.activeExitEntry(this.forcedCountry);
     return [
       {
         id: "1",
@@ -109,12 +111,26 @@ export class DryRunTorControlClient extends EventEmitter implements TorControlLi
     ];
   }
 
-  currentExit(exitCountry?: string): ExitIpResult {
-    if (exitCountry) {
-      const matched = SIMULATED_EXITS.find((e) => e.cc === exitCountry);
-      if (matched) return { ip: matched.ip, isTor: true };
+  async setExitCountry(countryCode: string): Promise<void> {
+    this.forcedCountry = countryCode.trim().toLowerCase();
+  }
+
+  async closeBuiltCircuits(): Promise<number> {
+    this.exitIdx = (this.exitIdx + 1) % SIMULATED_EXITS.length;
+    return 1;
+  }
+
+  private activeExitEntry(exitCountry?: string): { ip: string; cc: string } {
+    const target = (exitCountry ?? this.forcedCountry).trim().toLowerCase();
+    if (target) {
+      const matched = SIMULATED_EXITS.find((e) => e.cc === target);
+      if (matched) return matched;
     }
-    return { ip: SIMULATED_EXITS[this.exitIdx].ip, isTor: true };
+    return SIMULATED_EXITS[this.exitIdx];
+  }
+
+  currentExit(exitCountry?: string): ExitIpResult {
+    return { ip: this.activeExitEntry(exitCountry).ip, isTor: true };
   }
 
   close(): void {

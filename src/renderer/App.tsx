@@ -153,8 +153,8 @@ export const App: React.FC = () => {
 
   const handleRegionSelect = async (code: string) => {
     await handleUpdateSettings({ exitCountry: code });
-    if (snapshot.phase === "connected") {
-      showToast("Region updated. Reconnect to apply exit region.");
+    if (snapshot.phase === "connected" || snapshot.phase === "rotating") {
+      showToast("Switching exit region...");
     }
   };
 

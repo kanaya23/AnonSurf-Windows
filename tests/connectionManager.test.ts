@@ -50,6 +50,10 @@ class FakeController extends EventEmitter implements TorControllerLike {
 
 class FakeControl extends EventEmitter implements TorControlLike {
   newNymCount = 0;
+  exitCountryCalls: string[] = [];
+  closeCircuitsCount = 0;
+  currentCountry = "de";
+
   async connect() {}
   async authenticate() {}
   async subscribeBandwidth() {}
@@ -64,10 +68,18 @@ class FakeControl extends EventEmitter implements TorControlLike {
     return { bytesRead: 0, bytesWritten: 0 };
   }
   async getCountryForIp() {
-    return "de";
+    return this.currentCountry;
   }
   async getCircuits() {
     return [{ id: "1", status: "BUILT", relays: ["G1", "M1", "E1"] }];
+  }
+  async setExitCountry(countryCode: string) {
+    this.exitCountryCalls.push(countryCode);
+    this.currentCountry = countryCode || "de";
+  }
+  async closeBuiltCircuits() {
+    this.closeCircuitsCount += 1;
+    return 1;
   }
   close() {}
 }
@@ -118,6 +130,13 @@ describe("ConnectionManager", () => {
     // Second immediate rotation hits cooldown
     await cm.rotateIdentity();
     expect(fakeCtrl.newNymCount).toBe(1);
+
+    // Live region switching while connected
+    const switched = await cm.applyExitCountryLive("nl");
+    expect(fakeCtrl.exitCountryCalls).toContain("nl");
+    expect(fakeCtrl.closeCircuitsCount).toBe(1);
+    expect(switched.exitCountryCode).toBe("nl");
+    expect(cm.getSettings().exitCountry).toBe("nl");
 
     const disc = await cm.disconnect();
     expect(disc.phase).toBe("disconnected");

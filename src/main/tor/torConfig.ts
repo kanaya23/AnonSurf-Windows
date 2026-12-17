@@ -26,8 +26,6 @@ export function buildTorrc(options: TorrcOptions): string {
     `DataDirectory "${toTorPath(options.dataDirectory)}"`,
     "CookieAuthentication 1",
     "AvoidDiskWrites 1",
-    "EnforceDistinctSubnets 0",
-    "NewCircuitPeriod 15",
   ];
 
   if (options.geoipPath && fs.existsSync(options.geoipPath)) {

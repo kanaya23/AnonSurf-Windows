@@ -95,15 +95,17 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
 
   const subtitle = isBootstrapping
     ? `${snapshot.bootstrapSummary || "Establishing circuits"} (${snapshot.bootstrapPercent}%)`
-    : isConnected
-      ? snapshot.exitIp
-        ? null
-        : "Verifying exit address..."
-      : isDisconnecting
-        ? "Restoring direct system proxy..."
-        : isError
+    : snapshot.phase === "rotating"
+      ? "Switching Tor circuit..."
+      : isConnected
+        ? snapshot.exitIp
           ? null
-          : "Your traffic connects directly.";
+          : "Verifying exit address..."
+        : isDisconnecting
+          ? "Restoring direct system proxy..."
+          : isError
+            ? null
+            : "Your traffic connects directly.";
 
   const badgeModifier = isConnected
     ? "connected"

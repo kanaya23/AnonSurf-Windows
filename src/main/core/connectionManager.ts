@@ -27,6 +27,8 @@ export interface TorControlLike {
   getTrafficTotals(): Promise<{ bytesRead: number; bytesWritten: number }>;
   getCountryForIp(ip: string): Promise<string | null>;
   getCircuits(): Promise<CircuitInfo[]>;
+  setExitCountry(countryCode: string): Promise<void>;
+  closeBuiltCircuits(): Promise<number>;
   on(event: "bw", listener: (data: { bytesRead: number; bytesWritten: number }) => void): this;
   close(): void;
 }
@@ -67,6 +69,8 @@ export class ConnectionManager extends EventEmitter {
   private statsTimer: NodeJS.Timeout | null = null;
   private cooldownTimer: NodeJS.Timeout | null = null;
   private lastNewNymAt = 0;
+  private lastExitRelay: string | null = null;
+  private lastIpCheckAt = 0;
   private cancelRequested = false;
 
   private state: ConnectionSnapshot;
@@ -181,8 +185,70 @@ export class ConnectionManager extends EventEmitter {
       this.configureAutoRotateTimer(updated.autoRotateMinutes);
     }
 
+    if (
+      patch.exitCountry !== undefined &&
+      prev.exitCountry !== updated.exitCountry &&
+      this.state.phase === "connected"
+    ) {
+      void this.applyExitCountryChange(updated.exitCountry);
+    }
+
     this.pushLog("info", "app", "Updated application settings.");
     return updated;
+  }
+
+  applyExitCountryLive(countryCode: string): Promise<ConnectionSnapshot> {
+    const updated = this.deps.settingsStore.update({ exitCountry: countryCode });
+    this.pushLog(
+      "info",
+      "app",
+      `Updated exit region to ${updated.exitCountry ? updated.exitCountry.toUpperCase() : "Automatic"}.`,
+    );
+    return this.applyExitCountryChange(updated.exitCountry);
+  }
+
+  private applyExitCountryChange(countryCode: string): Promise<ConnectionSnapshot> {
+    return this.enqueueOp(async () => {
+      if (this.state.phase !== "connected" || !this.controlClient) {
+        return this.getSnapshot();
+      }
+
+      this.patchState({
+        phase: "rotating",
+        exitIp: null,
+        exitCountryCode: null,
+        exitCountryName: null,
+        isTorVerified: false,
+      });
+
+      try {
+        await this.controlClient.setExitCountry(countryCode);
+        const closed = await this.controlClient.closeBuiltCircuits();
+        try {
+          await this.controlClient.newNym();
+          this.lastNewNymAt = Date.now();
+          this.startCooldownTicker();
+        } catch {
+          // Tor rate-limits NEWNYM to once per 10s; closing circuits already forces rebuild
+        }
+        this.lastExitRelay = null;
+        this.pushLog(
+          "info",
+          "control",
+          `Applied live exit region (${countryCode ? countryCode.toUpperCase() : "Automatic"}), closed ${closed} circuit(s).`,
+        );
+        this.patchState({ phase: "connected" });
+        await this.populateExitMetadata(3);
+      } catch (err) {
+        this.pushLog(
+          "error",
+          "control",
+          `Failed to switch exit region live: ${(err as Error).message}`,
+        );
+        this.patchState({ phase: "connected" });
+      }
+      return this.getSnapshot();
+    });
   }
 
   connect(): Promise<ConnectionSnapshot> {
@@ -325,9 +391,11 @@ export class ConnectionManager extends EventEmitter {
           error: null,
         });
 
+        this.lastExitRelay = null;
+        this.lastIpCheckAt = 0;
         this.configureAutoRotateTimer(settings.autoRotateMinutes);
         this.configureStatsTimer();
-        void this.populateExitMetadata();
+        void this.populateExitMetadata(3);
 
         return this.getSnapshot();
       } catch (err) {
@@ -464,7 +532,7 @@ export class ConnectionManager extends EventEmitter {
           exitCountryName: null,
           isTorVerified: false,
         });
-        await this.populateExitMetadata();
+        await this.populateExitMetadata(3);
       } catch (err) {
         this.pushLog(
           "error",
@@ -588,54 +656,84 @@ export class ConnectionManager extends EventEmitter {
     }
   }
 
-  private async populateExitMetadata(): Promise<void> {
+  private async populateExitMetadata(maxAttempts = 3): Promise<void> {
     const ports = this.state.activePorts;
     const ctrl = this.controlClient;
     if (!ports || this.state.phase !== "connected") return;
 
-    try {
-      const checkFn =
-        this.deps.checkExitIp ??
-        ((httpPort: number) =>
-          checkExitIpViaTorHttpTunnel({ httpProxyPort: httpPort }));
-      const ipRes = await checkFn(ports.http);
-      if (this.state.phase !== "connected") return;
+    const checkFn =
+      this.deps.checkExitIp ??
+      ((httpPort: number) =>
+        checkExitIpViaTorHttpTunnel({ httpProxyPort: httpPort }));
 
-      let countryCode: string | null = null;
-      if (ctrl) {
-        try {
-          countryCode = await ctrl.getCountryForIp(ipRes.ip);
-        } catch {
-          countryCode = null;
+    let lastErr: Error | null = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (this.state.phase !== "connected" || !this.state.activePorts) return;
+      try {
+        const ipRes = await checkFn(ports.http);
+        if (this.state.phase !== "connected") return;
+
+        let countryCode: string | null = null;
+        if (ctrl) {
+          try {
+            countryCode = await ctrl.getCountryForIp(ipRes.ip);
+          } catch {
+            countryCode = null;
+          }
+        }
+
+        const expectedCountry = this.deps.settingsStore.get().exitCountry;
+        if (
+          expectedCountry &&
+          countryCode &&
+          countryCode !== expectedCountry &&
+          attempt < maxAttempts - 1
+        ) {
+          await new Promise((r) => setTimeout(r, 1500));
+          continue;
+        }
+
+        let circuits = this.state.circuits;
+        if (ctrl) {
+          try {
+            circuits = await ctrl.getCircuits();
+          } catch {
+            // Non-fatal
+          }
+        }
+
+        this.lastIpCheckAt = Date.now();
+        const firstRelays = circuits[0]?.relays;
+        if (firstRelays && firstRelays.length > 0) {
+          this.lastExitRelay = firstRelays[firstRelays.length - 1];
+        }
+
+        this.patchState({
+          exitIp: ipRes.ip,
+          isTorVerified: ipRes.isTor,
+          exitCountryCode: countryCode,
+          exitCountryName: getCountryName(countryCode),
+          circuits,
+        });
+        this.pushLog(
+          "info",
+          "app",
+          `Verified exit IP: ${ipRes.ip}${countryCode ? ` (${countryCode.toUpperCase()})` : ""}`,
+        );
+        return;
+      } catch (err) {
+        lastErr = err as Error;
+        if (attempt < maxAttempts - 1) {
+          await new Promise((r) => setTimeout(r, 1500));
         }
       }
+    }
 
-      let circuits = this.state.circuits;
-      if (ctrl) {
-        try {
-          circuits = await ctrl.getCircuits();
-        } catch {
-          // Non-fatal
-        }
-      }
-
-      this.patchState({
-        exitIp: ipRes.ip,
-        isTorVerified: ipRes.isTor,
-        exitCountryCode: countryCode,
-        exitCountryName: getCountryName(countryCode),
-        circuits,
-      });
-      this.pushLog(
-        "info",
-        "app",
-        `Verified exit IP: ${ipRes.ip}${countryCode ? ` (${countryCode.toUpperCase()})` : ""}`,
-      );
-    } catch (err) {
+    if (lastErr) {
       this.pushLog(
         "warn",
         "app",
-        `Could not verify exit IP yet: ${(err as Error).message}`,
+        `Could not verify exit IP yet: ${lastErr.message}`,
       );
     }
   }
@@ -665,6 +763,21 @@ export class ConnectionManager extends EventEmitter {
       try {
         const circuits = await this.controlClient.getCircuits();
         this.patchState({ circuits });
+
+        const firstRelays = circuits[0]?.relays;
+        const primaryExit =
+          firstRelays && firstRelays.length > 0
+            ? firstRelays[firstRelays.length - 1]
+            : null;
+        if (
+          primaryExit &&
+          this.lastExitRelay &&
+          primaryExit !== this.lastExitRelay &&
+          Date.now() - this.lastIpCheckAt >= 15_000
+        ) {
+          this.lastExitRelay = primaryExit;
+          void this.populateExitMetadata(1);
+        }
       } catch {
         // Ignore transient control errors
       }
