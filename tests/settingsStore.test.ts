@@ -48,6 +48,11 @@ describe("SettingsStore & Portable Path Resolution", () => {
       exitCountry: "JP",
       autoRotateMinutes: 10,
       basePort: 12000,
+      tunnelMode: "full_system",
+      splitTunnelMode: "exclude",
+      splitTunnelApps: ["C:\\Apps\\Discord.exe", "curl.exe"],
+      bridgeMode: "snowflake",
+      ephemeralMode: true,
     });
 
     expect(updated.theme).toBe("dark");
@@ -55,10 +60,15 @@ describe("SettingsStore & Portable Path Resolution", () => {
     expect(updated.exitCountry).toBe("jp");
     expect(updated.autoRotateMinutes).toBe(10);
     expect(updated.basePort).toBe(12000);
+    expect(updated.tunnelMode).toBe("full_system");
+    expect(updated.splitTunnelApps).toEqual(["discord.exe", "curl.exe"]);
+    expect(updated.bridgeMode).toBe("snowflake");
+    expect(updated.ephemeralMode).toBe(true);
 
     const reloaded = new SettingsStore(dir);
     expect(reloaded.get()).toEqual(updated);
 
     expect(() => store.update({ basePort: 80 })).toThrow();
+    expect(() => store.update({ splitTunnelApps: ["bad;app"] })).toThrow();
   });
 });

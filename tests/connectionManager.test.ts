@@ -9,6 +9,7 @@ import {
   TorControlLike,
   TorControllerLike,
 } from "../src/main/core/connectionManager";
+import { DryRunHelperClient } from "../src/main/helper/helperClient";
 import { DryRunProxyAdapter } from "../src/main/proxy/proxyAdapter";
 import { ProxyBackupStore } from "../src/main/proxy/windowsProxyManager";
 import { ActivePorts } from "../src/shared/types";
@@ -26,6 +27,10 @@ class FakeController extends EventEmitter implements TorControllerLike {
   authCookiePath: string | null = null;
   running = false;
   shouldFail = false;
+
+  get pid() {
+    return this.running ? 9999 : null;
+  }
 
   isRunning() {
     return this.running;
@@ -51,6 +56,7 @@ class FakeController extends EventEmitter implements TorControllerLike {
 class FakeControl extends EventEmitter implements TorControlLike {
   newNymCount = 0;
   exitCountryCalls: string[] = [];
+  excludedExitsCalls: string[][] = [];
   closeCircuitsCount = 0;
   currentCountry = "de";
 
@@ -71,11 +77,21 @@ class FakeControl extends EventEmitter implements TorControlLike {
     return this.currentCountry;
   }
   async getCircuits() {
-    return [{ id: "1", status: "BUILT", relays: ["G1", "M1", "E1"] }];
+    return [
+      {
+        id: "1",
+        status: "BUILT",
+        relays: ["G1", "M1", "E1"],
+        exitFingerprint: "$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      },
+    ];
   }
   async setExitCountry(countryCode: string) {
     this.exitCountryCalls.push(countryCode);
     this.currentCountry = countryCode || "de";
+  }
+  async setExcludedExits(fingerprints: string[]) {
+    this.excludedExitsCalls.push(fingerprints);
   }
   async closeBuiltCircuits() {
     this.closeCircuitsCount += 1;
@@ -100,6 +116,7 @@ describe("ConnectionManager", () => {
         lyrebirdPath: null,
         geoipPath: null,
         geoip6Path: null,
+        ptConfigPath: null,
       },
       settingsStore,
       proxyAdapter,
@@ -138,10 +155,64 @@ describe("ConnectionManager", () => {
     expect(switched.exitCountryCode).toBe("nl");
     expect(cm.getSettings().exitCountry).toBe("nl");
 
+    // Skip current exit -> excludes active fingerprint
+    const skipped = await cm.skipCurrentExit();
+    expect(fakeCtrl.excludedExitsCalls[0]).toEqual([
+      "$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    ]);
+    expect(skipped.excludedExitsCount).toBe(1);
+
     const disc = await cm.disconnect();
     expect(disc.phase).toBe("disconnected");
     expect(proxyBackupStore.hasDirtyBackup()).toBe(false);
 
+    await cm.dispose();
+  });
+
+  it("supports full_system mode and engages WFP kill switch if tor.exe exits unexpectedly", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anonsurf-full-"));
+    tempDirs.push(dir);
+    const settingsStore = new SettingsStore(dir);
+    settingsStore.update({ tunnelMode: "full_system", splitTunnelMode: "exclude", splitTunnelApps: ["discord.exe"] });
+    const proxyAdapter = new DryRunProxyAdapter();
+    const proxyBackupStore = new ProxyBackupStore(dir);
+    const fakeController = new FakeController();
+    const fakeCtrl = new FakeControl();
+    const helper = new DryRunHelperClient();
+
+    const cm = new ConnectionManager({
+      dataDir: dir,
+      torPaths: {
+        torBinaryPath: "tor.exe",
+        lyrebirdPath: null,
+        geoipPath: null,
+        geoip6Path: null,
+        ptConfigPath: null,
+      },
+      settingsStore,
+      proxyAdapter,
+      proxyBackupStore,
+      dryRun: true,
+      createController: () => fakeController,
+      createControlClient: () => fakeCtrl,
+      createHelperClient: () => helper,
+      checkExitIp: async () => ({ ip: "185.220.101.42", isTor: true }),
+    });
+
+    const snap = await cm.connect();
+    expect(snap.phase).toBe("connected");
+    expect(snap.activeMode).toBe("full_system");
+    expect(snap.helperStatus).toBe("running");
+
+    // Simulate tor.exe crashing unexpectedly while tunnel is active
+    fakeController.emit("exit", { code: 1, signal: null });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(cm.getSnapshot().killSwitchEngaged).toBe(true);
+    expect(cm.getSnapshot().helperStatus).toBe("kill_switch");
+
+    const unlocked = await cm.disconnect();
+    expect(unlocked.killSwitchEngaged).toBe(false);
+    expect(unlocked.helperStatus).toBe("idle");
     await cm.dispose();
   });
 
@@ -162,6 +233,7 @@ describe("ConnectionManager", () => {
         lyrebirdPath: null,
         geoipPath: null,
         geoip6Path: null,
+        ptConfigPath: null,
       },
       settingsStore,
       proxyAdapter,

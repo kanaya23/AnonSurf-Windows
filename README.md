@@ -1,33 +1,36 @@
 # AnonSurf
 
-Standalone portable Windows desktop application that routes system HTTP, HTTPS, and SOCKS traffic through Tor with one click.
+Standalone portable Windows desktop application that routes either full-system traffic (Wintun + WFP kill switch) or system proxy traffic through Tor with one click.
 
 ## Features
 
-- **Portable Single-File Executable**: Runs directly from `AnonSurf-2.0.0-portable.exe` with zero installation. Settings and Tor state are stored beside the executable in `anonsurf-data/` when writable (falling back to `%APPDATA%/anonsurf` otherwise).
-- **Modern Tor Runtime**: Bundles the official 64-bit Tor Expert Bundle (`16.0.4`, Tor `0.4.9.18`) with GeoIP databases and `lyrebird` pluggable transports (`obfs4` / `webtunnel` bridges).
-- **Crash-Safe System Proxy Management**: Captures the previous Windows `Internet Settings` snapshot (`ProxyEnable`, `ProxyServer`, `ProxyOverride`, `AutoConfigURL`) into `proxy-backup.json` before applying Tor, restores it cleanly on exit, and recovers automatically on next launch if an unclean shutdown occurred.
-- **ControlPort Telemetry & Identity Rotation**: Live bootstrap progress, verified exit IP and country lookup through Tor's HTTP tunnel, circuit inspection, `SIGNAL NEWNYM` rotation with cooldown tracking, and optional auto-rotation (`Off`, `10m`, `30m`).
-- **Live Exit Region Locking**: Selecting an Exit Region applies live without reconnecting (`SETCONF ExitNodes` + closing prior circuits) and locks all sites and circuits to the chosen country; in Automatic mode, Tor may use different exit relays per destination for cross-site unlinkability.
+- **Portable Single-File Executable**: Runs directly from `AnonSurf-3.0.0-portable.exe` with zero installation. Settings and Tor state are stored beside the executable in `anonsurf-data/` when writable (falling back to `%APPDATA%/anonsurf` otherwise), or automatically wiped in Ephemeral mode.
+- **Full-System Tunnel (`Wintun` + `WFP` Kill Switch)**: Captures system TCP and UDP/53 DNS traffic via a virtual Wintun adapter (`anonsurf-helper.exe`), enforces dynamic `FWPM_SESSION_FLAG_DYNAMIC` WFP kill-switch rules, blocks non-Tor UDP and IPv6 leaks, excludes RFC 1918 LAN and Tailscale remote links by default, and includes per-app split tunneling (`Off` / `Exclude` / `Include`) with per-app circuit isolation.
+- **Zero-Admin Proxy Mode Fallback**: Captures the previous Windows `Internet Settings` snapshot (`ProxyEnable`, `ProxyServer`, `ProxyOverride`, `AutoConfigURL`) into `proxy-backup.json` before applying Tor, restores it cleanly on exit, and recovers automatically on next launch if an unclean shutdown occurred.
+- **DNS Leak Prevention & `.onion` Resolution**: Transparently intercepts UDP port 53 (including hardcoded `8.8.8.8` / `1.1.1.1`) into Tor `DNSPort`, activates `AutomapHostsOnResolve 1` (`10.192.0.0/10`) for `.onion` addresses, and supports `obfs4` (built-in or custom) and built-in `Snowflake` bridges via `lyrebird.exe`.
+- **ControlPort Telemetry, Identity Rotation & Skip Exit**: Live bootstrap progress, verified exit IP and country lookup, `SIGNAL NEWNYM` rotation, one-click **Skip exit** (`ExcludeExitNodes`), live **Exit region** locking, `Ctrl+Shift+X` emergency panic disconnect, 1-click Leak Self-Audit, and clock-skew / captive-portal preflight checks.
+- **Modern Tor Runtime & Integrity Verification**: Bundles the 64-bit Tor Expert Bundle (`16.0.4`, Tor `0.4.9.18`) with GeoIP databases, `lyrebird.exe`, `wintun.dll` (`0.14.1`), and `anonsurf-helper.exe`, verified at startup against `resources/manifest.sha256.json`.
 - **Material You Interface**: Light, Dark, and System themes across four tonal color palettes (`Teal`, `Indigo`, `Terracotta`, `Plum`), system tray integration, and keyboard-accessible controls.
 
 ## Running the Portable Build
 
-1. Download or build `release/AnonSurf-2.0.0-portable.exe`.
-2. Double-click `AnonSurf-2.0.0-portable.exe`.
-3. Click **Connect to Tor** to bootstrap Tor and apply the local proxy (`127.0.0.1`).
-4. Click **Disconnect** (or **Quit & Disconnect** from the system tray) to restore your previous direct or custom proxy configuration.
+1. Download or build `release/AnonSurf-3.0.0-portable.exe`.
+2. Double-click `AnonSurf-3.0.0-portable.exe`.
+3. Select **Full-System** (requests UAC elevation for the Wintun/WFP helper) or **Proxy Only** in **Settings**, then click **Connect to Tor**.
+4. Click **Disconnect** (or press `Ctrl+Shift+X` while connected, or choose **Quit & Disconnect** from the system tray) to tear down the tunnel and restore network settings.
 
-## Emergency Proxy Recovery
+## Emergency Network & Proxy Recovery
 
-If Windows proxy settings ever remain pointing to `127.0.0.1` after a forced power loss and you do not wish to relaunch AnonSurf (which auto-recovers on startup), run [`reset_proxy.bat`](reset_proxy.bat) to clear `ProxyEnable`, `ProxyServer`, and `AutoConfigURL` and notify WinINET immediately.
+- **Full-System / Proxy Recovery**: If a power loss or forced termination ever leaves a stale virtual adapter, route, WFP rule, or proxy setting behind, run [`reset_network.bat`](reset_network.bat) (wraps [`scripts/emergency-reset.ps1`](scripts/emergency-reset.ps1)) as Administrator to immediately restore physical routing, flush DNS, and clear proxy overrides.
+- **Proxy-Only Recovery**: Run [`reset_proxy.bat`](reset_proxy.bat) to clear `ProxyEnable`, `ProxyServer`, and `AutoConfigURL` and notify WinINET immediately.
 
-## Development & Packaging
+## Development, Testing & Packaging
 
-Prerequisites: Node.js 20+ and npm.
+Prerequisites: Node.js 20+, npm, and Rust toolchain (for `anonsurf-helper.exe`).
 
 ```powershell
 npm install
+node scripts/build-helper.mjs --test
 npm run typecheck
 npm test
 npm run build
@@ -39,7 +42,15 @@ npm run build
 npm run verify:ui
 ```
 
-`verify:ui` launches Electron with `ANONSURF_DRY_RUN=1` and `ANONSURF_TEST_HIDDEN=1`, using an isolated temporary data directory and simulated Tor/proxy adapters so host network and Windows Registry settings are untouched.
+`verify:ui` launches Electron with `ANONSURF_DRY_RUN=1` and `ANONSURF_TEST_HIDDEN=1`, using an isolated temporary data directory and simulated Tor/helper/proxy adapters so host network and Windows Registry settings are untouched.
+
+### Live Elevated Full-System Leak Drill (Administrator)
+
+Run in an elevated PowerShell window to verify real Wintun routing, transparent DNS interception, WFP kill-switch isolation, and automatic teardown (protected by a 90-second dead-man timer and Tailscale/LAN safety):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/run-elevated-leak-drill.ps1
+```
 
 ### Building the Portable Executable
 
@@ -48,8 +59,8 @@ $env:CSC_IDENTITY_AUTO_DISCOVERY = "false"
 npm run package:portable
 ```
 
-Output artifacts are written to `release/AnonSurf-2.0.0-portable.exe` and `release/win-unpacked/`.
+Output artifacts are written to `release/AnonSurf-3.0.0-portable.exe` and `release/win-unpacked/`.
 
 ## Attribution
 
-AnonSurf uses Tor and pluggable transport binaries distributed by [The Tor Project](https://www.torproject.org/). Please use the Tor network responsibly and respect relay operators.
+AnonSurf uses Tor and pluggable transport binaries distributed by [The Tor Project](https://www.torproject.org/) and Wintun by [WireGuard](https://www.wintun.net/). Please use the Tor network responsibly and respect relay operators.

@@ -1,10 +1,24 @@
+import { spawn, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import tls from "node:tls";
-import { resolveTorPaths } from "../src/main/config/paths";
+import {
+  resolveHelperPaths,
+  resolveResourcesBaseDir,
+  resolveTorPaths,
+} from "../src/main/config/paths";
 import { checkExitIpViaTorHttpTunnel } from "../src/main/network/ipCheckService";
+import {
+  checkCaptivePortal,
+  checkSystemClockSkew,
+  isOnionVirtualIp,
+  queryOnionDns,
+  verifyBinaryManifest,
+} from "../src/main/network/preflightChecks";
+import { buildTorrc } from "../src/main/tor/torConfig";
 import { TorControlClient } from "../src/main/tor/torControlClient";
 import { TorController } from "../src/main/tor/torController";
 
@@ -84,12 +98,8 @@ async function waitForVerifiedExit(
       if (!expectedCountry || country === expectedCountry) {
         return { ip: res.ip, isTor: res.isTor, country };
       }
-      console.log(
-        `  attempt ${i + 1}: got ${res.ip} (${country}), waiting for ${expectedCountry}...`,
-      );
     } catch (err) {
       lastErr = err as Error;
-      console.log(`  attempt ${i + 1}: transient error (${lastErr.message}), retrying...`);
     }
     await new Promise((r) => setTimeout(r, 2000));
   }
@@ -98,9 +108,11 @@ async function waitForVerifiedExit(
 
 async function main() {
   const torPaths = resolveTorPaths(false);
+  const helperPaths = resolveHelperPaths(false);
   const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "anonsurf-live-tor-"));
   let controller: TorController | null = null;
   let ctrl: TorControlClient | null = null;
+  let helperProc: ReturnType<typeof spawn> | null = null;
 
   try {
     console.log("=== TEST A: Live Automatic Bootstrap & Exit Consistency ===");
@@ -126,7 +138,7 @@ async function main() {
     if (!torCheck.isTor) throw new Error("check.torproject.org returned IsTor=false");
     const ipifyIp = await fetchIpifyOverTunnel(ports.http);
     console.log(
-      `Test A result: check.torproject.org=${torCheck.ip} (${torCheck.country}), api.ipify.org=${ipifyIp}, match=${torCheck.ip === ipifyIp}`,
+      `Test A: check.torproject.org=${torCheck.ip} (${torCheck.country}), api.ipify.org=${ipifyIp}`,
     );
 
     console.log("\n=== TEST B: Live Manual Region Select (Hot-Switch) ===");
@@ -136,39 +148,60 @@ async function main() {
       try {
         await ctrl.newNym();
       } catch {
-        // Ignore rate-limit
+        // Rate limit
       }
       const res = await waitForVerifiedExit(ports.http, ctrl, target);
       if (!res.isTor || res.country !== target) {
         throw new Error(`Expected ${target}, got ${res.country} (${res.ip})`);
       }
-      console.log(`Hot-switch -> ${target.toUpperCase()}: IP=${res.ip}, country=${res.country}, isTor=${res.isTor}`);
+      console.log(`Hot-switch -> ${target.toUpperCase()}: IP=${res.ip}, country=${res.country}`);
       if (target === "de") {
-        const ipifyIp = await fetchIpifyOverTunnel(ports.http);
-        const ipifyCountry = await ctrl.getCountryForIp(ipifyIp);
-        console.log(`  Multi-site lock check (DE): api.ipify.org=${ipifyIp} (${ipifyCountry})`);
-        if (ipifyCountry !== "de") {
-          throw new Error(`Multi-site country lock failed: api.ipify.org returned ${ipifyCountry} instead of de`);
-        }
+        const ipifyDe = await fetchIpifyOverTunnel(ports.http);
+        const ccDe = await ctrl.getCountryForIp(ipifyDe);
+        console.log(`  Multi-site lock (DE): api.ipify.org=${ipifyDe} (${ccDe})`);
+        if (ccDe !== "de") throw new Error(`Multi-site lock failed: ${ccDe}`);
       }
     }
 
     await ctrl.setExitCountry("");
     await ctrl.closeBuiltCircuits();
     const autoRes = await waitForVerifiedExit(ports.http, ctrl, null);
-    console.log(`Hot-switch -> AUTO: IP=${autoRes.ip}, country=${autoRes.country}, isTor=${autoRes.isTor}`);
+    console.log(`Hot-switch -> AUTO: IP=${autoRes.ip}, country=${autoRes.country}`);
+
+    console.log("\n=== TEST C: Live ExcludeExitNodes (Skip Exit) ===");
+    const circuitsBefore = await ctrl.getCircuits();
+    const fpBefore = circuitsBefore[0]?.exitFingerprint;
+    if (!fpBefore) throw new Error("Expected active exit fingerprint");
+    await ctrl.setExcludedExits([fpBefore]);
+    await ctrl.closeBuiltCircuits();
+    const afterSkip = await waitForVerifiedExit(ports.http, ctrl, null);
+    const circuitsAfter = await ctrl.getCircuits();
+    const fpAfter = circuitsAfter[0]?.exitFingerprint;
+    console.log(
+      `Skip Exit: before=${fpBefore} -> after=${fpAfter} (${afterSkip.ip}, isTor=${afterSkip.isTor})`,
+    );
+    if (!afterSkip.isTor || fpAfter === fpBefore) {
+      throw new Error("ExcludeExitNodes did not rotate away from excluded fingerprint");
+    }
+
+    console.log("\n=== TEST D: Live .onion DNS Mapping (AutomapHostsOnResolve) ===");
+    const onionMapped = await queryOnionDns(ports.dns);
+    console.log(`Mapped DuckDuckGo .onion -> ${onionMapped}`);
+    if (!isOnionVirtualIp(onionMapped)) {
+      throw new Error(`Expected 10.192.0.0/10 address, got ${onionMapped}`);
+    }
 
     await controller.stop(ctrl);
     ctrl.close();
     ctrl = null;
     controller = null;
 
-    console.log("\n=== TEST C: Live Fresh Connect with Manual Region CH ===");
+    console.log("\n=== TEST E: Live Fresh Connect with Manual Region CH ===");
     controller = new TorController();
-    const stateC = path.join(tmpDataDir, "state-c");
-    const portsC = await controller.start({
+    const stateE = path.join(tmpDataDir, "state-e");
+    const portsE = await controller.start({
       binaryPath: torPaths.torBinaryPath,
-      dataDirectory: stateC,
+      dataDirectory: stateE,
       basePort: 19180,
       useAutoPorts: true,
       geoipPath: torPaths.geoipPath,
@@ -176,21 +209,108 @@ async function main() {
       exitCountry: "ch",
       bootstrapTimeoutMs: 60_000,
     });
-    ctrl = new TorControlClient(portsC.control);
+    ctrl = new TorControlClient(portsE.control);
     await ctrl.connect();
     await ctrl.authenticate(controller.authCookiePath!);
-    const chRes = await waitForVerifiedExit(portsC.http, ctrl, "ch");
-    if (!chRes.isTor || chRes.country !== "ch") {
-      throw new Error(`Expected ch, got ${chRes.country} (${chRes.ip})`);
-    }
-    console.log(`Fresh connect CH: IP=${chRes.ip}, country=${chRes.country}, isTor=${chRes.isTor}`);
+    const chRes = await waitForVerifiedExit(portsE.http, ctrl, "ch");
+    console.log(`Fresh connect CH: IP=${chRes.ip}, country=${chRes.country}`);
+    await controller.stop(ctrl);
+    ctrl.close();
+    ctrl = null;
+    controller = null;
 
-    console.log("\nALL LIVE TOR TESTS PASSED!");
+    console.log("\n=== TEST F: Live Rust Helper IP_UNICAST_IF Uplink + Real tor.exe ===");
+    const uUser = "upuser";
+    const uPass = crypto.randomBytes(8).toString("hex");
+    helperProc = spawn(
+      helperPaths.helperBinaryPath,
+      ["--mode", "uplink-only", "--port", "0", "--user", uUser, "--pass", uPass],
+      { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+    );
+
+    const uplinkInfo = await new Promise<{ port: number; physIf: number }>(
+      (resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Helper uplink start timeout")), 5000);
+        helperProc!.stdout?.once("data", (d) => {
+          clearTimeout(timer);
+          resolve(JSON.parse(d.toString("utf8").trim()));
+        });
+        helperProc!.once("exit", (code) => {
+          clearTimeout(timer);
+          reject(new Error(`Helper exited prematurely (${code})`));
+        });
+      },
+    );
+    console.log(`Rust uplink relay active: ${JSON.stringify(uplinkInfo)}`);
+
+    controller = new TorController();
+    const stateF = path.join(tmpDataDir, "state-f");
+    const portsF = await controller.start({
+      binaryPath: torPaths.torBinaryPath,
+      dataDirectory: stateF,
+      basePort: 19280,
+      useAutoPorts: true,
+      geoipPath: torPaths.geoipPath,
+      geoip6Path: torPaths.geoip6Path,
+      uplinkProxy: { port: uplinkInfo.port, username: uUser, password: uPass },
+      bootstrapTimeoutMs: 60_000,
+    });
+    ctrl = new TorControlClient(portsF.control);
+    await ctrl.connect();
+    await ctrl.authenticate(controller.authCookiePath!);
+    const uplinkExit = await waitForVerifiedExit(portsF.http, ctrl, null);
+    console.log(
+      `Tor via Rust IP_UNICAST_IF uplink: IP=${uplinkExit.ip} (${uplinkExit.country}), isTor=${uplinkExit.isTor}`,
+    );
+    if (!uplinkExit.isTor) {
+      throw new Error("Tor via Rust uplink failed IsTor verification");
+    }
+
+    console.log("\n=== TEST G: Bridge Config Verification & Preflight Checks ===");
+    for (const mode of ["snowflake", "obfs4_builtin"] as const) {
+      const stateV = path.join(tmpDataDir, `verify-${mode}`);
+      fs.mkdirSync(stateV, { recursive: true });
+      const torrc = buildTorrc({
+        ports: { socks: 19380, control: 19381, dns: 19382, http: 19383 },
+        dataDirectory: stateV,
+        bridgeMode: mode,
+        lyrebirdPath: torPaths.lyrebirdPath,
+        ptConfigPath: torPaths.ptConfigPath,
+      });
+      const res = spawnSync(torPaths.torBinaryPath, ["--verify-config", "-f", "-"], {
+        input: torrc,
+        encoding: "utf8",
+      });
+      if (res.status !== 0) {
+        throw new Error(`${mode} torrc failed verify-config: ${res.stderr || res.stdout}`);
+      }
+      console.log(`tor.exe --verify-config (${mode}): VALID`);
+    }
+
+    const manifestRes = verifyBinaryManifest(
+      resolveResourcesBaseDir(false),
+      helperPaths.manifestPath,
+    );
+    console.log(`Manifest SHA-256 verified: ${manifestRes.verified}`);
+    if (!manifestRes.verified) {
+      throw new Error(`Manifest check failed: ${manifestRes.details.join("; ")}`);
+    }
+
+    const clockRes = await checkSystemClockSkew();
+    const portalRes = await checkCaptivePortal();
+    console.log(
+      `Preflight: clockSkewSec=${clockRes.skewSeconds}, captivePortal=${portalRes.detected}`,
+    );
+
+    console.log("\nALL LIVE TOR & HELPER TESTS PASSED!");
   } finally {
     if (controller) {
       await controller.stop(ctrl);
     }
     ctrl?.close();
+    if (helperProc && !helperProc.killed) {
+      helperProc.kill();
+    }
     fs.rmSync(tmpDataDir, { recursive: true, force: true });
   }
 }

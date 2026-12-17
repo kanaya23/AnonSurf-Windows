@@ -99,7 +99,12 @@ describe("TorControlClient", () => {
 
     const circuits = await client.getCircuits();
     expect(circuits).toEqual([
-      { id: "7", status: "BUILT", relays: ["GuardOne", "MiddleTwo", "ExitThree"] },
+      {
+        id: "7",
+        status: "BUILT",
+        relays: ["GuardOne", "MiddleTwo", "ExitThree"],
+        exitFingerprint: null,
+      },
     ]);
 
     const cc = await client.getCountryForIp("185.220.101.42");
@@ -107,11 +112,15 @@ describe("TorControlClient", () => {
 
     await client.setExitCountry("de");
     await client.setExitCountry("");
+    await client.setExcludedExits(["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]);
+    await client.setExcludedExits([]);
     const closedCount = await client.closeBuiltCircuits();
     expect(closedCount).toBe(1);
     expect(recordedCmds).toEqual([
       "SETCONF ExitNodes={de} StrictNodes=1",
       "RESETCONF ExitNodes StrictNodes",
+      "SETCONF ExcludeExitNodes=$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "RESETCONF ExcludeExitNodes",
       "CLOSECIRCUIT 7",
     ]);
 

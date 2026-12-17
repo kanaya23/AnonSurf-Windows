@@ -1,10 +1,10 @@
-# AnonSurf v2.0 Design Direction (`DESIGN.md`)
+# AnonSurf v3.0 Design Direction (`DESIGN.md`)
 
 ## Design Read
 Reading this as: desktop privacy utility for Windows users, in a Google Material You (Material Design 3) tonal surface language, dial **ENERGY 2 / RHYTHM 2 / MOTION 2**.
 
 ## Product Purpose & Identity
-AnonSurf turns Windows into an opt-in Tor privacy gateway in one click. Its interface does one job well: let the user connect, inspect their verified Tor exit identity, rotate circuits, and disconnect cleanly with zero ambiguity.
+AnonSurf turns Windows into an opt-in Tor privacy gateway in one click, supporting either a Full-System Wintun + WFP kill-switch tunnel or zero-admin system proxy fallback. Its interface does one job well: let the user connect, inspect their verified Tor exit identity, rotate or skip exit relays, audit leak protections, and disconnect cleanly with zero ambiguity.
 
 ## Aesthetic & Material You (M3) System
 
@@ -43,6 +43,7 @@ All text-on-surface and text-on-container pairs enforce WCAG AA (`>= 4.5:1` norm
 | Material You tonal palettes (4 seeds) | Gives users authentic M3 personalization while bounding each viewport to 1 primary accent + tonal neutrals. |
 | Single primary stadium CTA (`28px`) | Establishes one unmistakable focal point on the main screen without competing buttons. |
 | Silent readiness (no header status pills) | Healthy disconnected or idle states stay quiet; status surfaces only in the hero shield or actionable errors. |
-| Progressive disclosure (`Settings`, `Diagnostics`) | Keeps ports, circuits, bridges, and raw logs accessible without crowding the primary connection flow. |
+| Progressive disclosure (`Settings`, `Diagnostics`) | Keeps dual-mode tunnel options, split tunneling, bridges, leak self-audit, leak counters, ports, circuits, and raw logs accessible without crowding the primary connection flow. |
+| Compact exit action (`Skip exit` pill + WebRTC/Tor Browser note) | Surfaces exit-block recovery and browser-fingerprint reality checks without adding extra top-level buttons or promotional banners. |
 | Tabular monospace strictly on IPs/ports/logs | Improves legibility of numeric addresses and ports without turning headings into decorative terminal cosplay. |
 | Determinate progress ring without idle pulse | Communicates genuine Tor bootstrap progress while honoring calm desktop ergonomics (zero perpetual motion). |
