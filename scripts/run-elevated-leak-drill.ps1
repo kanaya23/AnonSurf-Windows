@@ -57,6 +57,23 @@ function Invoke-NativeCmd {
     }
 }
 
+function Read-SharedText {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { return "" }
+    try {
+        $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $sr = New-Object System.IO.StreamReader($fs)
+        try {
+            return $sr.ReadToEnd()
+        } finally {
+            $sr.Dispose()
+            $fs.Dispose()
+        }
+    } catch {
+        return ""
+    }
+}
+
 $drillPassed = $false
 
 try {
@@ -76,7 +93,6 @@ try {
     Write-Host "[1/6] Helper uplink listening on 127.0.0.1:$upPort (physIf=$($up.uplink.physicalIfIndex))"
 
     $torrcPath = Join-Path $tmpState "torrc"
-    $torLogPath = Join-Path $tmpState "tor.log"
     $torStdout = Join-Path $tmpState "tor-stdout.log"
     $torStderr = Join-Path $tmpState "tor-stderr.log"
     $cleanState = $tmpState.Replace("\", "/")
@@ -94,18 +110,22 @@ Socks5ProxyUsername $upUser
 Socks5ProxyPassword $upPass
 GeoIPFile "$geoip"
 GeoIPv6File "$geoip6"
-Log notice file "$($torLogPath.Replace('\','/'))"
+Log notice stdout
 "@
     [System.IO.File]::WriteAllText($torrcPath, $torrcContent, (New-Object System.Text.UTF8Encoding($false)))
 
     $torProc = Start-Process -FilePath $torExe -ArgumentList "-f `"$torrcPath`"" -WindowStyle Hidden -RedirectStandardOutput $torStdout -RedirectStandardError $torStderr -PassThru
     $deadline = (Get-Date).AddSeconds(60)
+    $bootstrapped = $false
     while ((Get-Date) -lt $deadline) {
         if ($torProc.HasExited) { throw "tor.exe exited prematurely (code $($torProc.ExitCode))" }
-        if ((Test-Path $torLogPath) -and (Select-String -Path $torLogPath -Pattern "Bootstrapped 100%" -Quiet)) { break }
+        if ((Read-SharedText $torStdout) -match "Bootstrapped 100%") {
+            $bootstrapped = $true
+            break
+        }
         Start-Sleep -Milliseconds 300
     }
-    if (-not (Select-String -Path $torLogPath -Pattern "Bootstrapped 100%" -Quiet)) { throw "Tor bootstrap timed out" }
+    if (-not $bootstrapped) { throw "Tor bootstrap timed out" }
     Write-Host "[2/6] Tor bootstrapped 100% through Rust IP_UNICAST_IF uplink"
 
     $null = Send-PipeRpc -Writer $writer -Reader $reader -Id 3 -Body @{
@@ -164,10 +184,13 @@ Log notice file "$($torLogPath.Replace('\','/'))"
     $drillPassed = $true
 } catch {
     Write-Host "ERROR: $_" -ForegroundColor Red
-    foreach ($logFile in @((Join-Path $tmpState "tor.log"), (Join-Path $tmpState "tor-stderr.log"), (Join-Path $tmpState "tor-stdout.log"))) {
+    foreach ($logFile in @((Join-Path $tmpState "tor-stderr.log"), (Join-Path $tmpState "tor-stdout.log"))) {
         if (Test-Path $logFile) {
             Write-Host "--- Tail of $(Split-Path -Leaf $logFile) ---" -ForegroundColor Yellow
-            Get-Content $logFile -Tail 15 | ForEach-Object { Write-Host "  $_" }
+            $tailLines = (Read-SharedText $logFile) -split "`r?`n" | Select-Object -Last 15
+            foreach ($line in $tailLines) {
+                if ($line) { Write-Host "  $line" }
+            }
         }
     }
 } finally {
