@@ -130,5 +130,6 @@ node_modules/
 dist/
 release/
 anonsurf-data/
+helper/target/
 *.log
 .tmp/
