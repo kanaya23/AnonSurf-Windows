@@ -1,0 +1,6 @@
+Wintun Driver DLL Info
+======================
+Version: 0.14.1
+Architecture: amd64 (win32/x64)
+Source URL: https://www.wintun.net/builds/wintun-0.14.1.zip
+License: GPLv2 / Prebuilt signed binary from WireGuard (wintun.net)
