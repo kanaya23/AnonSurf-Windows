@@ -3,8 +3,8 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { ActivePorts } from "../../shared/types";
-import { buildTorrc } from "./torConfig";
+import { ActivePorts, BridgeMode } from "../../shared/types";
+import { buildTorrc, UplinkProxyConfig } from "./torConfig";
 import { TorControlClient } from "./torControlClient";
 
 export interface TorStartOptions {
@@ -15,9 +15,13 @@ export interface TorStartOptions {
   geoipPath?: string | null;
   geoip6Path?: string | null;
   exitCountry?: string;
+  excludedExitFingerprints?: string[];
+  bridgeMode?: BridgeMode;
   bridgesEnabled?: boolean;
   bridges?: string[];
   lyrebirdPath?: string | null;
+  ptConfigPath?: string | null;
+  uplinkProxy?: UplinkProxyConfig | null;
   bootstrapTimeoutMs?: number;
 }
 
@@ -92,6 +96,10 @@ export class TorController extends EventEmitter {
     return this.activePorts ? { ...this.activePorts } : null;
   }
 
+  get pid(): number | null {
+    return this.proc?.pid ?? null;
+  }
+
   get authCookiePath(): string | null {
     return this.cookiePath;
   }
@@ -124,9 +132,13 @@ export class TorController extends EventEmitter {
       geoipPath: options.geoipPath,
       geoip6Path: options.geoip6Path,
       exitCountry: options.exitCountry,
+      excludedExitFingerprints: options.excludedExitFingerprints,
+      bridgeMode: options.bridgeMode,
       bridgesEnabled: options.bridgesEnabled,
       bridges: options.bridges,
       lyrebirdPath: options.lyrebirdPath,
+      ptConfigPath: options.ptConfigPath,
+      uplinkProxy: options.uplinkProxy,
     });
 
     const args = [

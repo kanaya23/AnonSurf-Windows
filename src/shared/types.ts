@@ -9,6 +9,15 @@ export type ConnectionPhase =
 export type ThemeMode = "system" | "light" | "dark";
 export type ColorSeed = "teal" | "indigo" | "terracotta" | "plum";
 export type AutoRotateMinutes = 0 | 10 | 30;
+export type TunnelMode = "proxy" | "full_system";
+export type BridgeMode = "off" | "snowflake" | "obfs4_builtin" | "custom";
+export type SplitTunnelMode = "off" | "exclude" | "include";
+export type HelperStatus = "idle" | "running" | "kill_switch" | "error";
+
+export interface SplitTunnelConfig {
+  mode: SplitTunnelMode;
+  apps: string[];
+}
 
 export interface ActivePorts {
   socks: number;
@@ -21,6 +30,27 @@ export interface CircuitInfo {
   id: string;
   status: string;
   relays: string[];
+  exitFingerprint?: string | null;
+}
+
+export interface LeakCounters {
+  dnsIntercepted: number;
+  udpDropped: number;
+  ipv6Blocked: number;
+  tcpTorStreams: number;
+  tcpDirectStreams: number;
+}
+
+export interface AuditCheckItem {
+  id: string;
+  label: string;
+  status: "pass" | "warn" | "fail";
+  detail: string;
+}
+
+export interface LeakAuditReport {
+  timestamp: string;
+  checks: AuditCheckItem[];
 }
 
 export interface ConnectionErrorInfo {
@@ -40,6 +70,13 @@ export interface AppSettings {
   basePort: number;
   bridgesEnabled: boolean;
   bridges: string[];
+  tunnelMode: TunnelMode;
+  allowLan: boolean;
+  allowTailscale: boolean;
+  splitTunnelMode: SplitTunnelMode;
+  splitTunnelApps: string[];
+  bridgeMode: BridgeMode;
+  ephemeralMode: boolean;
 }
 
 export interface ConnectionSnapshot {
@@ -59,12 +96,21 @@ export interface ConnectionSnapshot {
   error: ConnectionErrorInfo | null;
   newNymCooldownSec: number;
   dryRun: boolean;
+  activeMode: TunnelMode;
+  killSwitchEngaged: boolean;
+  clockSkewWarning: string | null;
+  captivePortalDetected: boolean;
+  torBinaryVerified: boolean;
+  excludedExitsCount: number;
+  currentExitFingerprint: string | null;
+  leakCounters: LeakCounters;
+  helperStatus: HelperStatus;
 }
 
 export interface DiagnosticLogEntry {
   timestamp: string;
   level: "info" | "warn" | "error";
-  source: "tor" | "proxy" | "control" | "app";
+  source: "tor" | "proxy" | "control" | "helper" | "app";
   message: string;
 }
 

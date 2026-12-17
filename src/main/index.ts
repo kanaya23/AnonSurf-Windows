@@ -1,12 +1,18 @@
-import { app, BrowserWindow } from "electron";
+import { app, BrowserWindow, globalShortcut, powerMonitor } from "electron";
 import path from "node:path";
-import { resolveDataDir, resolveIconPath, resolveTorPaths } from "./config/paths";
+import {
+  resolveDataDir,
+  resolveHelperPaths,
+  resolveIconPath,
+  resolveTorPaths,
+} from "./config/paths";
 import { SettingsStore } from "./config/settingsStore";
 import { ConnectionManager } from "./core/connectionManager";
 import {
   DryRunTorControlClient,
   DryRunTorController,
 } from "./core/dryRunRuntime";
+import { DryRunHelperClient } from "./helper/helperClient";
 import { registerIpcHandlers } from "./ipc";
 import { DryRunProxyAdapter } from "./proxy/proxyAdapter";
 import {
@@ -85,6 +91,9 @@ function createMainWindow(iconPath: string | null): BrowserWindow {
 async function shutdownCleanly(): Promise<void> {
   if (isDisposing) return;
   isDisposing = true;
+  if (!isTestHidden) {
+    globalShortcut.unregisterAll();
+  }
   if (manager) {
     try {
       await manager.dispose();
@@ -100,6 +109,7 @@ app.whenReady().then(async () => {
 
   const dataDir = resolveDataDir(() => app.getPath("userData"));
   const torPaths = resolveTorPaths(app.isPackaged);
+  const helperPaths = resolveHelperPaths(app.isPackaged);
   const iconPath = resolveIconPath(app.isPackaged);
 
   const settingsStore = new SettingsStore(dataDir);
@@ -113,6 +123,8 @@ app.whenReady().then(async () => {
   manager = new ConnectionManager({
     dataDir,
     torPaths,
+    helperPaths,
+    isPackaged: app.isPackaged,
     settingsStore,
     proxyAdapter,
     proxyBackupStore,
@@ -124,6 +136,7 @@ app.whenReady().then(async () => {
             dryControl = new DryRunTorControlClient();
             return dryControl;
           },
+          createHelperClient: () => new DryRunHelperClient(),
           checkExitIp: async () =>
             dryControl
               ? dryControl.currentExit(settingsStore.get().exitCountry)
@@ -148,6 +161,10 @@ app.whenReady().then(async () => {
   registerIpcHandlers(manager, () => mainWindow, handleCloseButton);
 
   if (!isTestHidden) {
+    powerMonitor.on("resume", () => {
+      void manager?.onSystemResume();
+    });
+
     appTray = new AppTray({
       iconPath,
       manager,
@@ -164,7 +181,18 @@ app.whenReady().then(async () => {
       },
     });
     appTray.init();
-    manager.on("state", (snapshot) => appTray?.update(snapshot));
+    manager.on("state", (snapshot) => {
+      appTray?.update(snapshot);
+      if (snapshot.phase === "connected" || snapshot.phase === "bootstrapping") {
+        if (!globalShortcut.isRegistered("CommandOrControl+Shift+X")) {
+          globalShortcut.register("CommandOrControl+Shift+X", () => {
+            void manager?.panicDisconnect();
+          });
+        }
+      } else if (globalShortcut.isRegistered("CommandOrControl+Shift+X")) {
+        globalShortcut.unregister("CommandOrControl+Shift+X");
+      }
+    });
   }
 });
 

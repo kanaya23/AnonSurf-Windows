@@ -3,6 +3,7 @@ import {
   AppSettings,
   ConnectionSnapshot,
   EXIT_COUNTRIES,
+  TunnelMode,
 } from "../../shared/types";
 import {
   ChevronRightIcon,
@@ -18,8 +19,12 @@ interface ConnectionViewProps {
   onCancel: () => void;
   onDisconnect: () => void;
   onNewIdentity: () => void;
+  onSkipExit: () => void;
   onCopyIp: (ip: string) => void;
   onEmergencyReset: () => void;
+  onPauseCaptivePortal: () => void;
+  onResumeCaptivePortal: () => void;
+  onChangeMode: (mode: TunnelMode) => void;
   onOpenRegionPicker: () => void;
 }
 
@@ -49,8 +54,12 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
   onCancel,
   onDisconnect,
   onNewIdentity,
+  onSkipExit,
   onCopyIp,
   onEmergencyReset,
+  onPauseCaptivePortal,
+  onResumeCaptivePortal,
+  onChangeMode,
   onOpenRegionPicker,
 }) => {
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -69,6 +78,7 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
     snapshot.phase === "connected" || snapshot.phase === "rotating";
   const isDisconnecting = snapshot.phase === "disconnecting";
   const isError = snapshot.phase === "error";
+  const modeLocked = isBootstrapping || isConnected || isDisconnecting;
 
   const radius = 50;
   const circumference = 2 * Math.PI * radius;
@@ -86,7 +96,9 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
       : isDisconnecting
         ? "Disconnecting"
         : isError
-          ? "Connection failed"
+          ? snapshot.killSwitchEngaged
+            ? "Kill switch active"
+            : "Connection failed"
           : "Not protected";
 
   const activeRegionLabel =
@@ -102,10 +114,12 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
           ? null
           : "Verifying exit address..."
         : isDisconnecting
-          ? "Restoring direct system proxy..."
+          ? "Restoring network settings..."
           : isError
             ? null
-            : "Your traffic connects directly.";
+            : settings.tunnelMode === "full_system"
+              ? "Full-system Wintun tunnel selected (requires Administrator)."
+              : "Your traffic connects directly.";
 
   const badgeModifier = isConnected
     ? "connected"
@@ -178,17 +192,52 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
           </button>
         )}
 
-        {isError && snapshot.error && (
-          <div className="error-banner" role="alert">
-            <div>{snapshot.error.message}</div>
-            {snapshot.error.recoveryAction === "reset_proxy" && (
+        {snapshot.clockSkewWarning && (
+          <div className="inline-banner" role="status">
+            <span>{snapshot.clockSkewWarning}</span>
+          </div>
+        )}
+
+        {snapshot.captivePortalDetected && (
+          <div className="inline-banner" role="status">
+            <span>Wi-Fi sign-in may be required before connecting.</span>
+            {isConnected && snapshot.activeMode === "full_system" && (
               <div className="error-recovery-row">
                 <button
                   type="button"
                   className="btn-text"
-                  onClick={onEmergencyReset}
+                  onClick={onPauseCaptivePortal}
                 >
-                  Reset system proxy
+                  Pause for sign-in
+                </button>
+                <button
+                  type="button"
+                  className="btn-text"
+                  onClick={onResumeCaptivePortal}
+                >
+                  Resume
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {isError && snapshot.error && (
+          <div className="error-banner" role="alert">
+            <div>{snapshot.error.message}</div>
+            {(snapshot.error.recoveryAction === "reset_proxy" ||
+              snapshot.killSwitchEngaged) && (
+              <div className="error-recovery-row">
+                <button
+                  type="button"
+                  className="btn-text"
+                  onClick={
+                    snapshot.killSwitchEngaged ? onDisconnect : onEmergencyReset
+                  }
+                >
+                  {snapshot.killSwitchEngaged
+                    ? "Disconnect & unlock"
+                    : "Reset system proxy"}
                 </button>
               </div>
             )}
@@ -221,23 +270,58 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
                 Up {formatBytes(snapshot.bytesWritten)}
               </span>
             </div>
-            <button
-              type="button"
-              className="btn-tonal"
-              disabled={
-                snapshot.phase === "rotating" || snapshot.newNymCooldownSec > 0
-              }
-              onClick={onNewIdentity}
-            >
-              <RefreshIcon />
-              {snapshot.phase === "rotating"
-                ? "Rotating..."
-                : snapshot.newNymCooldownSec > 0
-                  ? `Wait ${snapshot.newNymCooldownSec}s`
-                  : "New identity"}
-            </button>
+            <div className="connected-btn-pair">
+              <button
+                type="button"
+                className="btn-tonal"
+                disabled={
+                  snapshot.phase === "rotating" || snapshot.newNymCooldownSec > 0
+                }
+                onClick={onNewIdentity}
+              >
+                <RefreshIcon />
+                {snapshot.phase === "rotating"
+                  ? "Rotating..."
+                  : snapshot.newNymCooldownSec > 0
+                    ? `Wait ${snapshot.newNymCooldownSec}s`
+                    : "New identity"}
+              </button>
+              <button
+                type="button"
+                className="btn-tonal"
+                disabled={snapshot.phase === "rotating"}
+                onClick={onSkipExit}
+              >
+                Skip exit
+              </button>
+            </div>
           </div>
         )}
+
+        <div
+          className="segmented-group cols-2"
+          role="group"
+          aria-label="Tunnel mode"
+        >
+          <button
+            type="button"
+            disabled={modeLocked}
+            aria-pressed={settings.tunnelMode === "proxy"}
+            className={`segmented-btn${settings.tunnelMode === "proxy" ? " active" : ""}`}
+            onClick={() => onChangeMode("proxy")}
+          >
+            Proxy
+          </button>
+          <button
+            type="button"
+            disabled={modeLocked}
+            aria-pressed={settings.tunnelMode === "full_system"}
+            className={`segmented-btn${settings.tunnelMode === "full_system" ? " active" : ""}`}
+            onClick={() => onChangeMode("full_system")}
+          >
+            Full tunnel
+          </button>
+        </div>
 
         <button
           type="button"

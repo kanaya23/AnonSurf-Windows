@@ -4,6 +4,7 @@ import {
   AppSettings,
   ConnectionSnapshot,
   DiagnosticLogEntry,
+  LeakAuditReport,
   ToastPayload,
 } from "../shared/types";
 
@@ -16,8 +17,13 @@ const api: AnonSurfApi = {
   disconnect: () => ipcRenderer.invoke("anonsurf:disconnect"),
   cancel: () => ipcRenderer.invoke("anonsurf:cancel"),
   newIdentity: () => ipcRenderer.invoke("anonsurf:newIdentity"),
+  skipCurrentExit: () => ipcRenderer.invoke("anonsurf:skipCurrentExit"),
   refreshIp: () => ipcRenderer.invoke("anonsurf:refreshIp"),
   emergencyReset: () => ipcRenderer.invoke("anonsurf:emergencyReset"),
+  pauseCaptivePortal: () => ipcRenderer.invoke("anonsurf:pauseCaptivePortal"),
+  resumeCaptivePortal: () => ipcRenderer.invoke("anonsurf:resumeCaptivePortal"),
+  runLeakAudit: (): Promise<LeakAuditReport> =>
+    ipcRenderer.invoke("anonsurf:runLeakAudit"),
   getLogs: () => ipcRenderer.invoke("anonsurf:getLogs"),
   clearLogs: () => ipcRenderer.invoke("anonsurf:clearLogs"),
   copyText: (text: string) => ipcRenderer.invoke("anonsurf:copyText", text),

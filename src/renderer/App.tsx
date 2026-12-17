@@ -4,6 +4,7 @@ import {
   ConnectionSnapshot,
   DiagnosticLogEntry,
   ToastPayload,
+  TunnelMode,
 } from "../shared/types";
 import { DEFAULT_SETTINGS } from "../shared/validation";
 import { ConnectionView } from "./components/ConnectionView";
@@ -30,6 +31,21 @@ const INITIAL_SNAPSHOT: ConnectionSnapshot = {
   error: null,
   newNymCooldownSec: 0,
   dryRun: false,
+  activeMode: "proxy",
+  killSwitchEngaged: false,
+  clockSkewWarning: null,
+  captivePortalDetected: false,
+  torBinaryVerified: true,
+  excludedExitsCount: 0,
+  currentExitFingerprint: null,
+  leakCounters: {
+    dnsIntercepted: 0,
+    udpDropped: 0,
+    ipv6Blocked: 0,
+    tcpTorStreams: 0,
+    tcpDirectStreams: 0,
+  },
+  helperStatus: "idle",
 };
 
 function resolveEffectiveTheme(mode: AppSettings["theme"]): "light" | "dark" {
@@ -129,8 +145,9 @@ export const App: React.FC = () => {
   const handleCopyReport = async () => {
     const lines = [
       `Phase: ${snapshot.phase}`,
+      `Mode: ${snapshot.activeMode}`,
+      `Helper: ${snapshot.helperStatus}`,
       `Tor Version: ${snapshot.torVersion ?? "Not running"}`,
-      `Exit IP: ${snapshot.exitIp ?? "None"}`,
       `Ports: ${snapshot.activePorts ? JSON.stringify(snapshot.activePorts) : "Inactive"}`,
       "--- Logs ---",
       ...logs.map((l) => `[${l.timestamp}] [${l.source}] [${l.level}] ${l.message}`),
@@ -158,6 +175,10 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleModeChange = async (mode: TunnelMode) => {
+    await handleUpdateSettings({ tunnelMode: mode });
+  };
+
   return (
     <div className="app-shell">
       <TopAppBar
@@ -176,8 +197,12 @@ export const App: React.FC = () => {
             onCancel={() => void window.anonsurf.cancel()}
             onDisconnect={() => void window.anonsurf.disconnect()}
             onNewIdentity={() => void window.anonsurf.newIdentity()}
+            onSkipExit={() => void window.anonsurf.skipCurrentExit()}
             onCopyIp={(ip) => void handleCopyIp(ip)}
             onEmergencyReset={() => void handleEmergencyReset()}
+            onPauseCaptivePortal={() => void window.anonsurf.pauseCaptivePortal()}
+            onResumeCaptivePortal={() => void window.anonsurf.resumeCaptivePortal()}
+            onChangeMode={(mode) => void handleModeChange(mode)}
             onOpenRegionPicker={() => setRegionPickerOpen(true)}
           />
         )}
@@ -197,6 +222,7 @@ export const App: React.FC = () => {
             logs={logs}
             onCopyReport={() => void handleCopyReport()}
             onClearLogs={() => void handleClearLogs()}
+            onRunLeakAudit={() => window.anonsurf.runLeakAudit()}
           />
         )}
       </main>

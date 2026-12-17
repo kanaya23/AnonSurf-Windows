@@ -2,6 +2,7 @@ import {
   AppSettings,
   ConnectionSnapshot,
   DiagnosticLogEntry,
+  LeakAuditReport,
   ToastPayload,
 } from "./types";
 
@@ -13,8 +14,12 @@ export interface AnonSurfApi {
   disconnect: () => Promise<ConnectionSnapshot>;
   cancel: () => Promise<ConnectionSnapshot>;
   newIdentity: () => Promise<ConnectionSnapshot>;
+  skipCurrentExit: () => Promise<ConnectionSnapshot>;
   refreshIp: () => Promise<ConnectionSnapshot>;
   emergencyReset: () => Promise<ConnectionSnapshot>;
+  pauseCaptivePortal: () => Promise<ConnectionSnapshot>;
+  resumeCaptivePortal: () => Promise<ConnectionSnapshot>;
+  runLeakAudit: () => Promise<LeakAuditReport>;
   getLogs: () => Promise<DiagnosticLogEntry[]>;
   clearLogs: () => Promise<void>;
   copyText: (text: string) => Promise<boolean>;

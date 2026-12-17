@@ -1,16 +1,18 @@
 {
   "name": "anonsurf",
-  "version": "2.0.0",
-  "description": "Portable Windows Tor system proxy desktop utility",
+  "version": "3.0.0",
+  "description": "Portable Windows Tor system proxy and full-system Wintun+WFP desktop utility",
   "main": "dist/main/index.js",
   "author": "AnonSurf Contributors",
   "license": "GPL-3.0-or-later",
   "scripts": {
     "dev": "npm run build:main && vite",
+    "build:helper": "node scripts/build-helper.mjs",
+    "generate:manifest": "node scripts/generate-manifest.mjs",
     "build:main": "node scripts/build-main.mjs",
     "build:renderer": "vite build",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.main.json --noEmit",
-    "build": "npm run typecheck && npm run build:main && npm run build:renderer",
+    "build": "npm run generate:manifest && npm run typecheck && npm run build:main && npm run build:renderer",
     "test": "vitest run",
     "test:live-tor": "node scripts/run-live-tor.mjs",
     "verify:ui": "node scripts/verify-ui.mjs",
@@ -55,6 +57,17 @@
         "filter": [
           "**/*"
         ]
+      },
+      {
+        "from": "resources/helper/win32",
+        "to": "helper/win32",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "resources/manifest.sha256.json",
+        "to": "manifest.sha256.json"
       }
     ],
     "win": {

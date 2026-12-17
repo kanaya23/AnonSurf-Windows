@@ -2,14 +2,17 @@ import React, { useEffect, useState } from "react";
 import {
   AppSettings,
   AutoRotateMinutes,
+  BridgeMode,
   ColorSeed,
   EXIT_COUNTRIES,
+  SplitTunnelMode,
   ThemeMode,
 } from "../../shared/types";
 import {
   DEFAULT_PROXY_BYPASS,
   sanitizeBridgeLines,
   sanitizeBypassList,
+  sanitizeSplitTunnelApps,
   validatePort,
 } from "../../shared/validation";
 import { CheckIcon, ChevronRightIcon } from "./Icons";
@@ -40,6 +43,10 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   const [portError, setPortError] = useState<string | null>(null);
   const [bridgesDraft, setBridgesDraft] = useState(settings.bridges.join("\n"));
   const [bridgesError, setBridgesError] = useState<string | null>(null);
+  const [splitAppsDraft, setSplitAppsDraft] = useState(
+    settings.splitTunnelApps.join(", "),
+  );
+  const [splitAppsError, setSplitAppsError] = useState<string | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
 
@@ -47,7 +54,13 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
     setBypassDraft(settings.proxyBypassList);
     setPortDraft(String(settings.basePort));
     setBridgesDraft(settings.bridges.join("\n"));
-  }, [settings.proxyBypassList, settings.basePort, settings.bridges]);
+    setSplitAppsDraft(settings.splitTunnelApps.join(", "));
+  }, [
+    settings.proxyBypassList,
+    settings.basePort,
+    settings.bridges,
+    settings.splitTunnelApps,
+  ]);
 
   useEffect(() => {
     if (!resetConfirmOpen) return;
@@ -96,6 +109,20 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
     }
   };
 
+  const commitSplitApps = async (value: string) => {
+    try {
+      const parts = value
+        .split(/[,\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const clean = sanitizeSplitTunnelApps(parts);
+      setSplitAppsError(null);
+      await onUpdateSettings({ splitTunnelApps: clean });
+    } catch (err) {
+      setSplitAppsError((err as Error).message);
+    }
+  };
+
   return (
     <div className="sheet-container">
       <section className="sheet-section" aria-label="Appearance">
@@ -139,7 +166,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
       </section>
 
       <section className="sheet-section" aria-label="Routing">
-        <h2 className="section-heading">Routing</h2>
+        <h2 className="section-heading">Routing &amp; tunnel</h2>
 
         <button
           type="button"
@@ -175,6 +202,141 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
         </div>
 
         <div className="field-block">
+          <span className="row-title">Bridge transport</span>
+          <div
+            className="segmented-group cols-4"
+            role="group"
+            aria-label="Bridge transport"
+          >
+            {(
+              [
+                { id: "off", label: "Off" },
+                { id: "snowflake", label: "Snowflake" },
+                { id: "obfs4_builtin", label: "obfs4" },
+                { id: "custom", label: "Custom" },
+              ] as Array<{ id: BridgeMode; label: string }>
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className={`segmented-btn${settings.bridgeMode === opt.id ? " active" : ""}`}
+                aria-pressed={settings.bridgeMode === opt.id}
+                onClick={() => void onUpdateSettings({ bridgeMode: opt.id })}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          {settings.bridgeMode === "custom" && (
+            <>
+              <textarea
+                id="bridges-textarea"
+                aria-label="Custom bridge lines"
+                className="m3-textarea"
+                placeholder="obfs4 <ip>:<port> <fingerprint> cert=... iat-mode=0"
+                value={bridgesDraft}
+                onChange={(ev) => setBridgesDraft(ev.target.value)}
+                onBlur={() => void commitBridges(bridgesDraft)}
+              />
+              {bridgesError && (
+                <span className="field-error">{bridgesError}</span>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="field-block">
+          <span className="row-title">Split tunneling (Full tunnel)</span>
+          <div
+            className="segmented-group"
+            role="group"
+            aria-label="Split tunnel mode"
+          >
+            {(
+              [
+                { id: "off", label: "Off" },
+                { id: "exclude", label: "Exclude" },
+                { id: "include", label: "Include" },
+              ] as Array<{ id: SplitTunnelMode; label: string }>
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className={`segmented-btn${settings.splitTunnelMode === opt.id ? " active" : ""}`}
+                aria-pressed={settings.splitTunnelMode === opt.id}
+                onClick={() => void onUpdateSettings({ splitTunnelMode: opt.id })}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          {settings.splitTunnelMode !== "off" && (
+            <>
+              <input
+                id="split-apps-input"
+                type="text"
+                aria-label="Split tunnel applications"
+                className="m3-input mono-data"
+                placeholder="discord.exe, curl.exe"
+                value={splitAppsDraft}
+                onChange={(ev) => setSplitAppsDraft(ev.target.value)}
+                onBlur={() => void commitSplitApps(splitAppsDraft)}
+              />
+              {splitAppsError ? (
+                <span className="field-error">{splitAppsError}</span>
+              ) : (
+                <span className="field-hint">
+                  Comma-separated `.exe` process names.
+                </span>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="switch-row">
+          <span className="row-label-group">
+            <span className="row-title">Allow local network (LAN)</span>
+            <span className="row-value">
+              Permit RFC 1918 local devices while blocking router DNS leaks
+            </span>
+          </span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.allowLan}
+            aria-label="Allow local network (LAN)"
+            className="m3-switch"
+            onClick={() =>
+              void onUpdateSettings({ allowLan: !settings.allowLan })
+            }
+          >
+            <span className="m3-switch-thumb" />
+          </button>
+        </div>
+
+        <div className="switch-row">
+          <span className="row-label-group">
+            <span className="row-title">Keep Tailscale reachable</span>
+            <span className="row-value">
+              Exempt Tailscale remote access from the WFP Kill Switch
+            </span>
+          </span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.allowTailscale}
+            aria-label="Keep Tailscale reachable"
+            className="m3-switch"
+            onClick={() =>
+              void onUpdateSettings({ allowTailscale: !settings.allowTailscale })
+            }
+          >
+            <span className="m3-switch-thumb" />
+          </button>
+        </div>
+
+        <div className="field-block">
           <div className="field-header">
             <label htmlFor="bypass-textarea" className="row-title">
               Proxy bypass list
@@ -201,7 +363,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
             <span className="field-error">{bypassError}</span>
           ) : (
             <span className="field-hint">
-              Semicolon-separated hosts that bypass Tor.
+              Semicolon-separated hosts that bypass Proxy mode.
             </span>
           )}
         </div>
@@ -229,6 +391,27 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
             <span className="m3-switch-thumb" />
           </button>
         </div>
+
+        <div className="switch-row">
+          <span className="row-label-group">
+            <span className="row-title">Ephemeral session</span>
+            <span className="row-value">
+              Wipe temporary Tor state and flush OS DNS cache on disconnect
+            </span>
+          </span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.ephemeralMode}
+            aria-label="Ephemeral session"
+            className="m3-switch"
+            onClick={() =>
+              void onUpdateSettings({ ephemeralMode: !settings.ephemeralMode })
+            }
+          >
+            <span className="m3-switch-thumb" />
+          </button>
+        </div>
       </section>
 
       <section className="sheet-section" aria-label="Advanced">
@@ -238,7 +421,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
           aria-expanded={advancedOpen}
           onClick={() => setAdvancedOpen((v) => !v)}
         >
-          <span>Advanced network &amp; recovery</span>
+          <span>Advanced ports &amp; recovery</span>
           <span
             style={{
               transform: advancedOpen ? "rotate(90deg)" : "none",
@@ -297,48 +480,6 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
               </div>
             )}
 
-            <div className="switch-row">
-              <span className="row-label-group">
-                <span className="row-title">Use Tor bridges</span>
-                <span className="row-value">
-                  Route through obfs4 or WebTunnel bridges
-                </span>
-              </span>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={settings.bridgesEnabled}
-                aria-label="Use Tor bridges"
-                className="m3-switch"
-                onClick={() =>
-                  void onUpdateSettings({
-                    bridgesEnabled: !settings.bridgesEnabled,
-                  })
-                }
-              >
-                <span className="m3-switch-thumb" />
-              </button>
-            </div>
-
-            {settings.bridgesEnabled && (
-              <div className="field-block">
-                <label htmlFor="bridges-textarea" className="row-title">
-                  Bridge lines
-                </label>
-                <textarea
-                  id="bridges-textarea"
-                  className="m3-textarea"
-                  placeholder="obfs4 <ip>:<port> <fingerprint> cert=... iat-mode=0"
-                  value={bridgesDraft}
-                  onChange={(ev) => setBridgesDraft(ev.target.value)}
-                  onBlur={() => void commitBridges(bridgesDraft)}
-                />
-                {bridgesError && (
-                  <span className="field-error">{bridgesError}</span>
-                )}
-              </div>
-            )}
-
             <button
               type="button"
               className="btn-danger-outline"
@@ -349,6 +490,11 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
           </div>
         )}
       </section>
+
+      <p className="privacy-note">
+        System routing hides your IP, but browser cookies and WebRTC can still
+        identify you. Use Tor Browser for maximum anonymity.
+      </p>
 
       {resetConfirmOpen && (
         <div

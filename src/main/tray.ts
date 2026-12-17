@@ -69,6 +69,11 @@ export class AppTray {
         enabled: snapshot.phase === "connected" && snapshot.newNymCooldownSec === 0,
         click: () => void this.manager.rotateIdentity(),
       },
+      {
+        label: "Panic disconnect",
+        enabled: snapshot.phase === "connected" || snapshot.phase === "bootstrapping",
+        click: () => void this.manager.panicDisconnect(),
+      },
       { type: "separator" },
       {
         label: "Quit & Disconnect",

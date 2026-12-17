@@ -1,5 +1,9 @@
+import { execFile } from "node:child_process";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import {
   ActivePorts,
   AppSettings,
@@ -8,14 +12,29 @@ import {
   ConnectionSnapshot,
   DiagnosticLogEntry,
   getCountryName,
+  LeakAuditReport,
+  LeakCounters,
 } from "../../shared/types";
-import { TorResourcePaths } from "../config/paths";
+import {
+  HelperResourcePaths,
+  resolveResourcesBaseDir,
+  TorResourcePaths,
+} from "../config/paths";
 import { SettingsStore } from "../config/settingsStore";
+import { HelperClient, WindowsNamedPipeHelperClient } from "../helper/helperClient";
 import { checkExitIpViaTorHttpTunnel, ExitIpResult } from "../network/ipCheckService";
+import {
+  checkCaptivePortal,
+  checkSystemClockSkew,
+  runLeakSelfAudit,
+  verifyBinaryManifest,
+} from "../network/preflightChecks";
 import { SystemProxyAdapter } from "../proxy/proxyAdapter";
 import { ProxyBackupStore } from "../proxy/windowsProxyManager";
 import { TorControlClient } from "../tor/torControlClient";
 import { TorController, TorStartOptions } from "../tor/torController";
+
+const execFileAsync = promisify(execFile);
 
 export interface TorControlLike {
   connect(timeoutMs?: number): Promise<void>;
@@ -28,6 +47,7 @@ export interface TorControlLike {
   getCountryForIp(ip: string): Promise<string | null>;
   getCircuits(): Promise<CircuitInfo[]>;
   setExitCountry(countryCode: string): Promise<void>;
+  setExcludedExits(fingerprints: string[]): Promise<void>;
   closeBuiltCircuits(): Promise<number>;
   on(event: "bw", listener: (data: { bytesRead: number; bytesWritten: number }) => void): this;
   close(): void;
@@ -35,6 +55,7 @@ export interface TorControlLike {
 
 export interface TorControllerLike {
   ports: ActivePorts | null;
+  pid: number | null;
   authCookiePath: string | null;
   isRunning(): boolean;
   start(options: TorStartOptions): Promise<ActivePorts>;
@@ -47,22 +68,36 @@ export interface TorControllerLike {
 export interface ConnectionManagerDeps {
   dataDir: string;
   torPaths: TorResourcePaths;
+  helperPaths?: HelperResourcePaths;
+  isPackaged?: boolean;
   settingsStore: SettingsStore;
   proxyAdapter: SystemProxyAdapter;
   proxyBackupStore: ProxyBackupStore;
   dryRun: boolean;
   createController?: () => TorControllerLike;
   createControlClient?: (port: number) => TorControlLike;
+  createHelperClient?: () => HelperClient;
   checkExitIp?: (httpPort: number) => Promise<ExitIpResult>;
+  checkClockSkewFn?: () => Promise<{ skewSeconds: number | null; warning: string | null }>;
+  checkCaptivePortalFn?: () => Promise<{ detected: boolean; detail: string | null }>;
+  flushOsDnsFn?: () => Promise<void>;
 }
 
 const MAX_LOG_ENTRIES = 300;
 const NEWNYM_COOLDOWN_MS = 10_000;
+const EMPTY_COUNTERS: LeakCounters = {
+  dnsIntercepted: 0,
+  udpDropped: 0,
+  ipv6Blocked: 0,
+  tcpTorStreams: 0,
+  tcpDirectStreams: 0,
+};
 
 export class ConnectionManager extends EventEmitter {
   private readonly deps: ConnectionManagerDeps;
   private controller: TorControllerLike | null = null;
   private controlClient: TorControlLike | null = null;
+  private helperClient: HelperClient | null = null;
   private logs: DiagnosticLogEntry[] = [];
   private opLock: Promise<void> = Promise.resolve();
   private autoRotateTimer: NodeJS.Timeout | null = null;
@@ -72,12 +107,23 @@ export class ConnectionManager extends EventEmitter {
   private lastExitRelay: string | null = null;
   private lastIpCheckAt = 0;
   private cancelRequested = false;
+  private excludedExits: string[] = [];
+  private ephemeralDir: string | null = null;
 
   private state: ConnectionSnapshot;
 
   constructor(deps: ConnectionManagerDeps) {
     super();
     this.deps = deps;
+
+    let torBinaryVerified = true;
+    if (!deps.dryRun && deps.helperPaths) {
+      const baseDir = resolveResourcesBaseDir(Boolean(deps.isPackaged));
+      const check = verifyBinaryManifest(baseDir, deps.helperPaths.manifestPath);
+      torBinaryVerified = check.verified;
+    }
+
+    const initialSettings = deps.settingsStore.get();
     this.state = {
       phase: "disconnected",
       bootstrapPercent: 0,
@@ -95,6 +141,15 @@ export class ConnectionManager extends EventEmitter {
       error: null,
       newNymCooldownSec: 0,
       dryRun: deps.dryRun,
+      activeMode: initialSettings.tunnelMode,
+      killSwitchEngaged: false,
+      clockSkewWarning: null,
+      captivePortalDetected: false,
+      torBinaryVerified,
+      excludedExitsCount: 0,
+      currentExitFingerprint: null,
+      leakCounters: { ...EMPTY_COUNTERS },
+      helperStatus: "idle",
     };
   }
 
@@ -104,6 +159,7 @@ export class ConnectionManager extends EventEmitter {
       activePorts: this.state.activePorts ? { ...this.state.activePorts } : null,
       circuits: this.state.circuits.map((c) => ({ ...c, relays: [...c.relays] })),
       error: this.state.error ? { ...this.state.error } : null,
+      leakCounters: { ...this.state.leakCounters },
     };
   }
 
@@ -193,6 +249,37 @@ export class ConnectionManager extends EventEmitter {
       void this.applyExitCountryChange(updated.exitCountry);
     }
 
+    if (
+      (patch.allowLan !== undefined ||
+        patch.allowTailscale !== undefined ||
+        patch.splitTunnelMode !== undefined ||
+        patch.splitTunnelApps !== undefined) &&
+      this.state.phase === "connected" &&
+      this.state.activeMode === "full_system" &&
+      this.helperClient
+    ) {
+      void this.helperClient
+        .updatePolicy({
+          allowLan: updated.allowLan,
+          allowTailscale: updated.allowTailscale,
+          splitTunnel: {
+            mode: updated.splitTunnelMode,
+            apps: updated.splitTunnelApps,
+          },
+        })
+        .catch((err) => {
+          this.pushLog(
+            "warn",
+            "helper",
+            `Failed to push live split-tunnel policy: ${(err as Error).message}`,
+          );
+        });
+    }
+
+    if (this.state.phase === "disconnected" && patch.tunnelMode !== undefined) {
+      this.patchState({ activeMode: updated.tunnelMode });
+    }
+
     this.pushLog("info", "app", "Updated application settings.");
     return updated;
   }
@@ -229,7 +316,7 @@ export class ConnectionManager extends EventEmitter {
           this.lastNewNymAt = Date.now();
           this.startCooldownTicker();
         } catch {
-          // Tor rate-limits NEWNYM to once per 10s; closing circuits already forces rebuild
+          // Rate-limited
         }
         this.lastExitRelay = null;
         this.pushLog(
@@ -262,10 +349,16 @@ export class ConnectionManager extends EventEmitter {
 
       this.cancelRequested = false;
       const settings = this.deps.settingsStore.get();
-      const torDataDir = path.join(this.deps.dataDir, "tor-state");
+      const activeMode = settings.tunnelMode;
+
+      const torDataDir = settings.ephemeralMode
+        ? fs.mkdtempSync(path.join(os.tmpdir(), "anonsurf-ephemeral-"))
+        : path.join(this.deps.dataDir, "tor-state");
+      this.ephemeralDir = settings.ephemeralMode ? torDataDir : null;
 
       this.patchState({
         phase: "bootstrapping",
+        activeMode,
         bootstrapPercent: 0,
         bootstrapSummary: "Starting Tor process",
         exitIp: null,
@@ -278,7 +371,72 @@ export class ConnectionManager extends EventEmitter {
         activePorts: null,
         circuits: [],
         error: null,
+        killSwitchEngaged: false,
+        clockSkewWarning: null,
+        captivePortalDetected: false,
+        leakCounters: { ...EMPTY_COUNTERS },
+        helperStatus: "idle",
       });
+
+      // Non-blocking clock skew preflight check
+      void this.runClockSkewPreflight();
+
+      let uplinkProxy: { port: number; username: string; password: string } | null =
+        null;
+
+      if (activeMode === "full_system") {
+        // Optional captive portal detection before engaging strict WFP
+        if (!this.deps.dryRun) {
+          const checkPortal =
+            this.deps.checkCaptivePortalFn ?? (() => checkCaptivePortal());
+          const portalRes = await checkPortal();
+          if (portalRes.detected) {
+            this.patchState({ captivePortalDetected: true });
+            this.pushLog(
+              "warn",
+              "app",
+              portalRes.detail ?? "Wi-Fi captive portal sign-in may be required.",
+            );
+          }
+        }
+
+        const helper = this.deps.createHelperClient
+          ? this.deps.createHelperClient()
+          : new WindowsNamedPipeHelperClient();
+        this.helperClient = helper;
+
+        try {
+          this.patchState({ bootstrapSummary: "Starting privileged tunnel helper" });
+          const helperBin = this.deps.helperPaths?.helperBinaryPath ?? "";
+          await helper.ensureStarted(helperBin);
+          const uplink = await helper.prepareUplink();
+          uplinkProxy = {
+            port: uplink.port,
+            username: uplink.username,
+            password: uplink.password,
+          };
+          this.patchState({ helperStatus: "running" });
+          this.pushLog(
+            "info",
+            "helper",
+            `Helper uplink relay listening on 127.0.0.1:${uplink.port} (ifIndex ${uplink.physicalIfIndex}).`,
+          );
+        } catch (err) {
+          const message = (err as Error).message || "Failed to start privileged helper.";
+          this.pushLog("error", "helper", message);
+          this.helperClient = null;
+          this.patchState({
+            phase: "error",
+            helperStatus: "error",
+            error: {
+              code: "HELPER_START_FAILED",
+              message,
+              recoveryAction: "retry",
+            },
+          });
+          return this.getSnapshot();
+        }
+      }
 
       const controller = this.deps.createController
         ? this.deps.createController()
@@ -306,7 +464,7 @@ export class ConnectionManager extends EventEmitter {
           this.pushLog(
             "error",
             "tor",
-            `Tor process stopped unexpectedly (code ${code ?? "null"}). Restoring proxy.`,
+            `Tor process stopped unexpectedly (code ${code ?? "null"}).`,
           );
           void this.handleUnexpectedTorExit();
         }
@@ -321,19 +479,26 @@ export class ConnectionManager extends EventEmitter {
           geoipPath: this.deps.torPaths.geoipPath,
           geoip6Path: this.deps.torPaths.geoip6Path,
           exitCountry: settings.exitCountry,
+          excludedExitFingerprints: this.excludedExits,
+          bridgeMode: settings.bridgeMode,
           bridgesEnabled: settings.bridgesEnabled,
           bridges: settings.bridges,
           lyrebirdPath: this.deps.torPaths.lyrebirdPath,
+          ptConfigPath: this.deps.torPaths.ptConfigPath,
+          uplinkProxy,
         });
 
         if (this.cancelRequested) {
           await controller.stop();
           this.controller = null;
+          await this.helperClient?.shutdown();
+          this.helperClient = null;
           this.patchState({
             phase: "disconnected",
             bootstrapPercent: 0,
             bootstrapSummary: "",
             activePorts: null,
+            helperStatus: "idle",
           });
           return this.getSnapshot();
         }
@@ -366,20 +531,47 @@ export class ConnectionManager extends EventEmitter {
             }
           });
         } catch {
-          // Bandwidth event subscription is non-fatal
+          // Non-fatal
         }
 
-        this.pushLog(
-          "info",
-          "proxy",
-          `Applying Windows system proxy on 127.0.0.1:${ports.http} (HTTP) and :${ports.socks} (SOCKS).`,
-        );
-
-        await this.deps.proxyBackupStore.captureAndApply(
-          this.deps.proxyAdapter,
-          ports,
-          settings.proxyBypassList,
-        );
+        if (activeMode === "full_system" && this.helperClient) {
+          const wintunDll = this.deps.helperPaths?.wintunDllPath ?? "";
+          const helperState = await this.helperClient.startTunnel({
+            torSocksPort: ports.socks,
+            torDnsPort: ports.dns,
+            torPid: controller.pid ?? 0,
+            wintunDllPath: wintunDll,
+            policy: {
+              allowLan: settings.allowLan,
+              allowTailscale: settings.allowTailscale,
+              splitTunnel: {
+                mode: settings.splitTunnelMode,
+                apps: settings.splitTunnelApps,
+              },
+            },
+          });
+          this.patchState({
+            leakCounters: helperState.leakCounters,
+            killSwitchEngaged: helperState.killSwitchEngaged,
+            helperStatus: "running",
+          });
+          this.pushLog(
+            "info",
+            "helper",
+            `Full-System Wintun + WFP active (ifIndex ${helperState.physicalIfIndex}).`,
+          );
+        } else {
+          this.pushLog(
+            "info",
+            "proxy",
+            `Applying Windows system proxy on 127.0.0.1:${ports.http} (HTTP) and :${ports.socks} (SOCKS).`,
+          );
+          await this.deps.proxyBackupStore.captureAndApply(
+            this.deps.proxyAdapter,
+            ports,
+            settings.proxyBypassList,
+          );
+        }
 
         this.patchState({
           phase: "connected",
@@ -402,24 +594,7 @@ export class ConnectionManager extends EventEmitter {
         const message = (err as Error).message || "Failed to connect to Tor.";
         this.pushLog("error", "app", message);
 
-        try {
-          await this.deps.proxyBackupStore.restoreAndClear(this.deps.proxyAdapter);
-        } catch {
-          // Best-effort proxy cleanup
-        }
-        try {
-          this.controlClient?.close();
-        } catch {
-          // Ignore
-        }
-        this.controlClient = null;
-
-        try {
-          await controller.stop();
-        } catch {
-          // Ignore
-        }
-        this.controller = null;
+        await this.cleanupActiveSession();
 
         if (this.cancelRequested) {
           this.patchState({
@@ -428,6 +603,7 @@ export class ConnectionManager extends EventEmitter {
             bootstrapSummary: "",
             activePorts: null,
             error: null,
+            helperStatus: "idle",
           });
         } else {
           const errorInfo: ConnectionErrorInfo = {
@@ -445,6 +621,7 @@ export class ConnectionManager extends EventEmitter {
             bootstrapSummary: "",
             activePorts: null,
             error: errorInfo,
+            helperStatus: "idle",
           });
         }
         return this.getSnapshot();
@@ -474,6 +651,9 @@ export class ConnectionManager extends EventEmitter {
         activePorts: null,
         circuits: [],
         error: null,
+        killSwitchEngaged: false,
+        helperStatus: "idle",
+        leakCounters: { ...EMPTY_COUNTERS },
       });
       return this.getSnapshot();
     });
@@ -481,7 +661,7 @@ export class ConnectionManager extends EventEmitter {
 
   disconnect(): Promise<ConnectionSnapshot> {
     return this.enqueueOp(async () => {
-      if (this.state.phase === "disconnected") {
+      if (this.state.phase === "disconnected" && !this.helperClient) {
         return this.getSnapshot();
       }
       this.patchState({ phase: "disconnecting" });
@@ -500,10 +680,24 @@ export class ConnectionManager extends EventEmitter {
         activePorts: null,
         circuits: [],
         error: null,
+        killSwitchEngaged: false,
+        captivePortalDetected: false,
+        currentExitFingerprint: null,
+        helperStatus: "idle",
+        leakCounters: { ...EMPTY_COUNTERS },
       });
-      this.pushLog("info", "app", "Disconnected from Tor and restored direct proxy.");
+      this.pushLog("info", "app", "Disconnected from Tor and restored network.");
       return this.getSnapshot();
     });
+  }
+
+  async panicDisconnect(): Promise<ConnectionSnapshot> {
+    this.excludedExits = [];
+    this.patchState({ excludedExitsCount: 0 });
+    const snap = await this.disconnect();
+    await this.flushOsDnsCache();
+    this.pushLog("warn", "app", "Executed Panic Disconnect and flushed OS DNS cache.");
+    return snap;
   }
 
   rotateIdentity(): Promise<ConnectionSnapshot> {
@@ -545,11 +739,136 @@ export class ConnectionManager extends EventEmitter {
     });
   }
 
+  skipCurrentExit(): Promise<ConnectionSnapshot> {
+    return this.enqueueOp(async () => {
+      if (this.state.phase !== "connected" || !this.controlClient) {
+        return this.getSnapshot();
+      }
+
+      const fp =
+        this.state.currentExitFingerprint ??
+        this.state.circuits[0]?.exitFingerprint ??
+        null;
+
+      if (!fp) {
+        this.pushLog("warn", "control", "No active exit fingerprint to exclude yet.");
+        return this.getSnapshot();
+      }
+
+      if (!this.excludedExits.includes(fp)) {
+        this.excludedExits.push(fp);
+        if (this.excludedExits.length > 32) {
+          this.excludedExits.shift();
+        }
+      }
+
+      this.patchState({
+        phase: "rotating",
+        exitIp: null,
+        exitCountryCode: null,
+        exitCountryName: null,
+        isTorVerified: false,
+        excludedExitsCount: this.excludedExits.length,
+      });
+
+      try {
+        await this.controlClient.setExcludedExits(this.excludedExits);
+        await this.controlClient.closeBuiltCircuits();
+        try {
+          await this.controlClient.newNym();
+          this.lastNewNymAt = Date.now();
+          this.startCooldownTicker();
+        } catch {
+          // Rate-limited
+        }
+        this.lastExitRelay = null;
+        this.pushLog(
+          "info",
+          "control",
+          `Excluded exit relay (${fp.slice(0, 9)}...) and switched circuit.`,
+        );
+        this.patchState({ phase: "connected" });
+        await this.populateExitMetadata(3);
+      } catch (err) {
+        this.pushLog(
+          "error",
+          "control",
+          `Failed to skip current exit: ${(err as Error).message}`,
+        );
+        this.patchState({ phase: "connected" });
+      }
+      return this.getSnapshot();
+    });
+  }
+
+  async pauseCaptivePortal(): Promise<ConnectionSnapshot> {
+    if (this.helperClient && this.state.activeMode === "full_system") {
+      await this.helperClient.pauseForCaptivePortal();
+      this.patchState({ captivePortalDetected: true });
+      this.pushLog("info", "helper", "Paused WFP blocks for captive portal sign-in.");
+    }
+    return this.getSnapshot();
+  }
+
+  async resumeCaptivePortal(): Promise<ConnectionSnapshot> {
+    if (this.helperClient && this.state.activeMode === "full_system") {
+      await this.helperClient.resumeFromCaptivePortal();
+      this.patchState({ captivePortalDetected: false });
+      this.pushLog("info", "helper", "Resumed WFP leak protection after captive portal.");
+    }
+    return this.getSnapshot();
+  }
+
+  async onSystemResume(): Promise<void> {
+    if (this.state.phase !== "connected") return;
+    this.pushLog("info", "app", "System resumed from sleep; checking tunnel health.");
+    if (this.helperClient && this.state.activeMode === "full_system") {
+      try {
+        await this.helperClient.updatePhysicalInterface();
+      } catch (err) {
+        this.pushLog(
+          "warn",
+          "helper",
+          `Could not refresh physical interface after resume: ${(err as Error).message}`,
+        );
+      }
+    }
+    if (this.controlClient) {
+      try {
+        await this.controlClient.closeBuiltCircuits();
+        await this.populateExitMetadata(2);
+      } catch {
+        // Ignore transient wake-up delay
+      }
+    }
+  }
+
+  async runLeakAudit(): Promise<LeakAuditReport> {
+    const checkFn =
+      this.deps.checkExitIp ??
+      ((httpPort: number) =>
+        checkExitIpViaTorHttpTunnel({ httpProxyPort: httpPort }));
+
+    return runLeakSelfAudit({
+      activeMode: this.state.activeMode,
+      httpPort: this.state.activePorts?.http ?? null,
+      dnsPort: this.state.activePorts?.dns ?? null,
+      torBinaryVerified: this.state.torBinaryVerified,
+      killSwitchEngaged: this.state.killSwitchEngaged,
+      helperActive:
+        this.state.activeMode === "full_system" &&
+        (this.state.helperStatus === "running" ||
+          this.state.helperStatus === "kill_switch"),
+      dryRun: this.deps.dryRun,
+      checkExitIpFn: checkFn,
+    });
+  }
+
   async refreshExitIp(): Promise<ConnectionSnapshot> {
     if (this.state.phase !== "connected") {
       return this.getSnapshot();
     }
-    await this.populateExitMetadata();
+    await this.populateExitMetadata(2);
     return this.getSnapshot();
   }
 
@@ -557,10 +876,11 @@ export class ConnectionManager extends EventEmitter {
     return this.enqueueOp(async () => {
       await this.cleanupActiveSession();
       await this.deps.proxyAdapter.emergencyReset();
+      await this.flushOsDnsCache();
       this.pushLog(
         "warn",
         "proxy",
-        "Executed emergency Windows proxy reset to direct connection.",
+        "Executed emergency proxy & network reset to direct connection.",
       );
       this.patchState({
         phase: "disconnected",
@@ -576,6 +896,9 @@ export class ConnectionManager extends EventEmitter {
         activePorts: null,
         circuits: [],
         error: null,
+        killSwitchEngaged: false,
+        helperStatus: "idle",
+        leakCounters: { ...EMPTY_COUNTERS },
       });
       return this.getSnapshot();
     });
@@ -588,6 +911,20 @@ export class ConnectionManager extends EventEmitter {
     });
   }
 
+  private async runClockSkewPreflight(): Promise<void> {
+    if (this.deps.dryRun) return;
+    try {
+      const fn = this.deps.checkClockSkewFn ?? (() => checkSystemClockSkew());
+      const res = await fn();
+      if (res.warning) {
+        this.patchState({ clockSkewWarning: res.warning });
+        this.pushLog("warn", "app", res.warning);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
   private async handleUnexpectedTorExit(): Promise<void> {
     await this.enqueueOp(async () => {
       this.clearTimers();
@@ -598,6 +935,29 @@ export class ConnectionManager extends EventEmitter {
       }
       this.controlClient = null;
       this.controller = null;
+
+      if (this.state.activeMode === "full_system" && this.helperClient) {
+        // Keep WFP Kill Switch engaged until user clicks Disconnect or Connect!
+        this.patchState({
+          phase: "error",
+          bootstrapPercent: 0,
+          bootstrapSummary: "",
+          activePorts: null,
+          exitIp: null,
+          exitCountryCode: null,
+          exitCountryName: null,
+          isTorVerified: false,
+          killSwitchEngaged: true,
+          helperStatus: "kill_switch",
+          error: {
+            code: "TOR_KILL_SWITCH_ENGAGED",
+            message:
+              "Tor stopped unexpectedly. WFP Kill Switch is blocking outbound leaks until you reconnect or disconnect.",
+            recoveryAction: "retry",
+          },
+        });
+        return;
+      }
 
       try {
         await this.deps.proxyBackupStore.restoreAndClear(this.deps.proxyAdapter);
@@ -625,6 +985,20 @@ export class ConnectionManager extends EventEmitter {
 
   private async cleanupActiveSession(): Promise<void> {
     this.clearTimers();
+    if (this.helperClient) {
+      try {
+        await this.helperClient.stopTunnel();
+        await this.helperClient.shutdown();
+      } catch (err) {
+        this.pushLog(
+          "warn",
+          "helper",
+          `Helper shutdown error: ${(err as Error).message}`,
+        );
+      }
+      this.helperClient = null;
+    }
+
     try {
       await this.deps.proxyBackupStore.restoreAndClear(this.deps.proxyAdapter);
     } catch (err) {
@@ -653,6 +1027,34 @@ export class ConnectionManager extends EventEmitter {
       ctrlClient?.close();
     } catch {
       // Ignore
+    }
+
+    if (this.ephemeralDir) {
+      try {
+        fs.rmSync(this.ephemeralDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup
+      }
+      this.ephemeralDir = null;
+      await this.flushOsDnsCache();
+    }
+  }
+
+  private async flushOsDnsCache(): Promise<void> {
+    if (this.deps.dryRun) return;
+    if (this.deps.flushOsDnsFn) {
+      await this.deps.flushOsDnsFn();
+      return;
+    }
+    if (process.platform === "win32") {
+      try {
+        await execFileAsync("ipconfig.exe", ["/flushdns"], {
+          windowsHide: true,
+          timeout: 4000,
+        });
+      } catch {
+        // Non-fatal
+      }
     }
   }
 
@@ -707,6 +1109,7 @@ export class ConnectionManager extends EventEmitter {
         if (firstRelays && firstRelays.length > 0) {
           this.lastExitRelay = firstRelays[firstRelays.length - 1];
         }
+        const currentExitFingerprint = circuits[0]?.exitFingerprint ?? null;
 
         this.patchState({
           exitIp: ipRes.ip,
@@ -714,11 +1117,12 @@ export class ConnectionManager extends EventEmitter {
           exitCountryCode: countryCode,
           exitCountryName: getCountryName(countryCode),
           circuits,
+          currentExitFingerprint,
         });
         this.pushLog(
           "info",
           "app",
-          `Verified exit IP: ${ipRes.ip}${countryCode ? ` (${countryCode.toUpperCase()})` : ""}`,
+          `Verified exit node (${countryCode ? countryCode.toUpperCase() : "unknown"}).`,
         );
         return;
       } catch (err) {
@@ -759,10 +1163,32 @@ export class ConnectionManager extends EventEmitter {
       this.statsTimer = null;
     }
     this.statsTimer = setInterval(async () => {
-      if (this.state.phase !== "connected" || !this.controlClient) return;
+      if (this.state.phase !== "connected") return;
+
+      if (this.helperClient && this.state.activeMode === "full_system") {
+        try {
+          const hs = await this.helperClient.getStatus();
+          this.patchState({
+            leakCounters: hs.leakCounters,
+            killSwitchEngaged: hs.killSwitchEngaged,
+            helperStatus: hs.killSwitchEngaged
+              ? "kill_switch"
+              : hs.tunnelActive
+                ? "running"
+                : "idle",
+          });
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      if (!this.controlClient) return;
       try {
         const circuits = await this.controlClient.getCircuits();
-        this.patchState({ circuits });
+        this.patchState({
+          circuits,
+          currentExitFingerprint: circuits[0]?.exitFingerprint ?? this.state.currentExitFingerprint,
+        });
 
         const firstRelays = circuits[0]?.relays;
         const primaryExit =
@@ -781,7 +1207,7 @@ export class ConnectionManager extends EventEmitter {
       } catch {
         // Ignore transient control errors
       }
-    }, 8000);
+    }, 5000);
     this.statsTimer.unref?.();
   }
 

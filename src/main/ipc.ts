@@ -20,8 +20,12 @@ export function registerIpcHandlers(
   ipcMain.handle("anonsurf:disconnect", () => manager.disconnect());
   ipcMain.handle("anonsurf:cancel", () => manager.cancelConnect());
   ipcMain.handle("anonsurf:newIdentity", () => manager.rotateIdentity());
+  ipcMain.handle("anonsurf:skipCurrentExit", () => manager.skipCurrentExit());
   ipcMain.handle("anonsurf:refreshIp", () => manager.refreshExitIp());
   ipcMain.handle("anonsurf:emergencyReset", () => manager.emergencyResetProxy());
+  ipcMain.handle("anonsurf:pauseCaptivePortal", () => manager.pauseCaptivePortal());
+  ipcMain.handle("anonsurf:resumeCaptivePortal", () => manager.resumeCaptivePortal());
+  ipcMain.handle("anonsurf:runLeakAudit", () => manager.runLeakAudit());
   ipcMain.handle("anonsurf:getLogs", () => manager.getLogs());
   ipcMain.handle("anonsurf:clearLogs", () => {
     manager.clearLogs();

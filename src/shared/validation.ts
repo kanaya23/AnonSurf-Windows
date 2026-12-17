@@ -1,8 +1,11 @@
 import {
   AppSettings,
   AutoRotateMinutes,
+  BridgeMode,
   ColorSeed,
+  SplitTunnelMode,
   ThemeMode,
+  TunnelMode,
 } from "./types";
 
 export const DEFAULT_PROXY_BYPASS =
@@ -21,11 +24,30 @@ export const DEFAULT_SETTINGS: AppSettings = {
   basePort: DEFAULT_BASE_PORT,
   bridgesEnabled: false,
   bridges: [],
+  tunnelMode: "proxy",
+  allowLan: true,
+  allowTailscale: true,
+  splitTunnelMode: "off",
+  splitTunnelApps: [],
+  bridgeMode: "off",
+  ephemeralMode: false,
 };
 
 const VALID_THEMES = new Set<ThemeMode>(["system", "light", "dark"]);
 const VALID_SEEDS = new Set<ColorSeed>(["teal", "indigo", "terracotta", "plum"]);
 const VALID_ROTATES = new Set<AutoRotateMinutes>([0, 10, 30]);
+const VALID_TUNNEL_MODES = new Set<TunnelMode>(["proxy", "full_system"]);
+const VALID_BRIDGE_MODES = new Set<BridgeMode>([
+  "off",
+  "snowflake",
+  "obfs4_builtin",
+  "custom",
+]);
+const VALID_SPLIT_MODES = new Set<SplitTunnelMode>([
+  "off",
+  "exclude",
+  "include",
+]);
 
 export function validatePort(port: unknown): number {
   const num = typeof port === "number" ? port : Number(port);
@@ -55,7 +77,6 @@ export function sanitizeBypassList(raw: unknown): string {
   if (trimmed.length > 4096) {
     throw new Error("Proxy bypass list is too long (max 4096 characters).");
   }
-  // Allow hostnames, wildcards, IPv6 brackets, colons, dots, dashes, underscores, semicolons, slashes, and <local>
   if (/[\r\n"'`$;&|]/.test(trimmed.replace(/;/g, ""))) {
     throw new Error("Proxy bypass list contains invalid control or shell characters.");
   }
@@ -90,7 +111,6 @@ export function sanitizeBridgeLines(lines: unknown): string[] {
     if (!BRIDGE_LINE_PATTERN.test(clean)) {
       throw new Error(`Invalid bridge line format: "${clean.slice(0, 40)}"`);
     }
-    // Reject obvious torrc directive smuggling or quotes
     if (/["\\`$;|]/.test(clean)) {
       throw new Error("Bridge line contains disallowed characters.");
     }
@@ -102,11 +122,48 @@ export function sanitizeBridgeLines(lines: unknown): string[] {
   return result;
 }
 
+export function sanitizeSplitTunnelApps(apps: unknown): string[] {
+  if (!Array.isArray(apps)) {
+    throw new Error("Split tunnel apps must be an array.");
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of apps) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim().toLowerCase();
+    if (!trimmed) continue;
+    const base = trimmed.split(/[\\/]/).pop() ?? "";
+    if (!/^[a-z0-9._-]+\.exe$/.test(base)) {
+      throw new Error(`Invalid application executable name: "${trimmed.slice(0, 40)}"`);
+    }
+    if (!seen.has(base)) {
+      seen.add(base);
+      out.push(base);
+    }
+  }
+  if (out.length > 64) {
+    throw new Error("Maximum of 64 split-tunnel applications supported.");
+  }
+  return out;
+}
+
+export function validateFingerprint(fp: string): string {
+  const clean = fp.trim().replace(/^\$/, "").toUpperCase();
+  if (!/^[0-9A-F]{40}$/.test(clean)) {
+    throw new Error(`Invalid Tor relay fingerprint: "${fp}"`);
+  }
+  return `$${clean}`;
+}
+
 export function validateSettingsPatch(
   current: AppSettings,
   patch: Partial<AppSettings>,
 ): AppSettings {
-  const next: AppSettings = { ...current };
+  const next: AppSettings = {
+    ...current,
+    bridges: [...current.bridges],
+    splitTunnelApps: [...current.splitTunnelApps],
+  };
 
   if (patch.theme !== undefined) {
     if (!VALID_THEMES.has(patch.theme)) {
@@ -155,15 +212,61 @@ export function validateSettingsPatch(
     next.basePort = validatePort(patch.basePort);
   }
 
-  if (patch.bridgesEnabled !== undefined) {
+  if (patch.bridges !== undefined) {
+    next.bridges = sanitizeBridgeLines(patch.bridges);
+  }
+
+  if (patch.bridgeMode !== undefined) {
+    if (!VALID_BRIDGE_MODES.has(patch.bridgeMode)) {
+      throw new Error("Invalid bridge transport mode.");
+    }
+    next.bridgeMode = patch.bridgeMode;
+    next.bridgesEnabled = patch.bridgeMode !== "off";
+  } else if (patch.bridgesEnabled !== undefined) {
     if (typeof patch.bridgesEnabled !== "boolean") {
       throw new Error("bridgesEnabled must be a boolean.");
     }
     next.bridgesEnabled = patch.bridgesEnabled;
+    next.bridgeMode = patch.bridgesEnabled ? "custom" : "off";
   }
 
-  if (patch.bridges !== undefined) {
-    next.bridges = sanitizeBridgeLines(patch.bridges);
+  if (patch.tunnelMode !== undefined) {
+    if (!VALID_TUNNEL_MODES.has(patch.tunnelMode)) {
+      throw new Error("Invalid tunnel mode.");
+    }
+    next.tunnelMode = patch.tunnelMode;
+  }
+
+  if (patch.allowLan !== undefined) {
+    if (typeof patch.allowLan !== "boolean") {
+      throw new Error("allowLan must be a boolean.");
+    }
+    next.allowLan = patch.allowLan;
+  }
+
+  if (patch.allowTailscale !== undefined) {
+    if (typeof patch.allowTailscale !== "boolean") {
+      throw new Error("allowTailscale must be a boolean.");
+    }
+    next.allowTailscale = patch.allowTailscale;
+  }
+
+  if (patch.splitTunnelMode !== undefined) {
+    if (!VALID_SPLIT_MODES.has(patch.splitTunnelMode)) {
+      throw new Error("Invalid split tunnel mode.");
+    }
+    next.splitTunnelMode = patch.splitTunnelMode;
+  }
+
+  if (patch.splitTunnelApps !== undefined) {
+    next.splitTunnelApps = sanitizeSplitTunnelApps(patch.splitTunnelApps);
+  }
+
+  if (patch.ephemeralMode !== undefined) {
+    if (typeof patch.ephemeralMode !== "boolean") {
+      throw new Error("ephemeralMode must be a boolean.");
+    }
+    next.ephemeralMode = patch.ephemeralMode;
   }
 
   return next;
@@ -171,10 +274,14 @@ export function validateSettingsPatch(
 
 export function coerceSettings(raw: unknown): AppSettings {
   if (!raw || typeof raw !== "object") {
-    return { ...DEFAULT_SETTINGS };
+    return { ...DEFAULT_SETTINGS, bridges: [], splitTunnelApps: [] };
   }
   const obj = raw as Record<string, unknown>;
-  const safe: AppSettings = { ...DEFAULT_SETTINGS };
+  const safe: AppSettings = {
+    ...DEFAULT_SETTINGS,
+    bridges: [],
+    splitTunnelApps: [],
+  };
 
   if (typeof obj.theme === "string" && VALID_THEMES.has(obj.theme as ThemeMode)) {
     safe.theme = obj.theme as ThemeMode;
@@ -218,15 +325,51 @@ export function coerceSettings(raw: unknown): AppSettings {
   } catch {
     safe.basePort = DEFAULT_SETTINGS.basePort;
   }
-  if (typeof obj.bridgesEnabled === "boolean") {
-    safe.bridgesEnabled = obj.bridgesEnabled;
-  }
   try {
     if (Array.isArray(obj.bridges)) {
       safe.bridges = sanitizeBridgeLines(obj.bridges);
     }
   } catch {
     safe.bridges = [];
+  }
+  if (
+    typeof obj.bridgeMode === "string" &&
+    VALID_BRIDGE_MODES.has(obj.bridgeMode as BridgeMode)
+  ) {
+    safe.bridgeMode = obj.bridgeMode as BridgeMode;
+    safe.bridgesEnabled = safe.bridgeMode !== "off";
+  } else if (typeof obj.bridgesEnabled === "boolean") {
+    safe.bridgesEnabled = obj.bridgesEnabled;
+    safe.bridgeMode = obj.bridgesEnabled ? "custom" : "off";
+  }
+
+  if (
+    typeof obj.tunnelMode === "string" &&
+    VALID_TUNNEL_MODES.has(obj.tunnelMode as TunnelMode)
+  ) {
+    safe.tunnelMode = obj.tunnelMode as TunnelMode;
+  }
+  if (typeof obj.allowLan === "boolean") {
+    safe.allowLan = obj.allowLan;
+  }
+  if (typeof obj.allowTailscale === "boolean") {
+    safe.allowTailscale = obj.allowTailscale;
+  }
+  if (
+    typeof obj.splitTunnelMode === "string" &&
+    VALID_SPLIT_MODES.has(obj.splitTunnelMode as SplitTunnelMode)
+  ) {
+    safe.splitTunnelMode = obj.splitTunnelMode as SplitTunnelMode;
+  }
+  try {
+    if (Array.isArray(obj.splitTunnelApps)) {
+      safe.splitTunnelApps = sanitizeSplitTunnelApps(obj.splitTunnelApps);
+    }
+  } catch {
+    safe.splitTunnelApps = [];
+  }
+  if (typeof obj.ephemeralMode === "boolean") {
+    safe.ephemeralMode = obj.ephemeralMode;
   }
 
   return safe;

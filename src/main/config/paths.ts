@@ -6,6 +6,13 @@ export interface TorResourcePaths {
   lyrebirdPath: string | null;
   geoipPath: string | null;
   geoip6Path: string | null;
+  ptConfigPath: string | null;
+}
+
+export interface HelperResourcePaths {
+  helperBinaryPath: string;
+  wintunDllPath: string;
+  manifestPath: string;
 }
 
 function isDirWritable(dirPath: string): boolean {
@@ -68,6 +75,11 @@ export function resolveTorPaths(
     "pluggable_transports",
     lyrebirdName,
   );
+  const ptConfigCandidate = path.join(
+    torDir,
+    "pluggable_transports",
+    "pt_config.json",
+  );
   const geoipCandidate = path.join(torDir, "geoip");
   const geoip6Candidate = path.join(torDir, "geoip6");
 
@@ -76,6 +88,17 @@ export function resolveTorPaths(
     lyrebirdPath: fs.existsSync(lyrebirdCandidate) ? lyrebirdCandidate : null,
     geoipPath: fs.existsSync(geoipCandidate) ? geoipCandidate : null,
     geoip6Path: fs.existsSync(geoip6Candidate) ? geoip6Candidate : null,
+    ptConfigPath: fs.existsSync(ptConfigCandidate) ? ptConfigCandidate : null,
+  };
+}
+
+export function resolveHelperPaths(isPackaged: boolean): HelperResourcePaths {
+  const baseDir = resolveResourcesBaseDir(isPackaged);
+  const helperDir = path.join(baseDir, "helper", "win32");
+  return {
+    helperBinaryPath: path.join(helperDir, "anonsurf-helper.exe"),
+    wintunDllPath: path.join(helperDir, "wintun.dll"),
+    manifestPath: path.join(baseDir, "manifest.sha256.json"),
   };
 }
 

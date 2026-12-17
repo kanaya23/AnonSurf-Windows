@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import net from "node:net";
 import { CircuitInfo } from "../../shared/types";
-import { validateCountryCode } from "../../shared/validation";
+import { validateCountryCode, validateFingerprint } from "../../shared/validation";
 
 interface PendingCommand {
   resolve: (lines: string[]) => void;
@@ -254,20 +254,37 @@ export class TorControlClient extends EventEmitter {
       if (!match) continue;
       const [, id, status, pathPart] = match;
       if (status !== "BUILT") continue;
-      const relays = pathPart && !pathPart.includes("=")
-        ? pathPart.split(",").map((hop) => {
-            const tildeIdx = hop.indexOf("~");
-            if (tildeIdx !== -1) {
-              return hop.slice(tildeIdx + 1);
-            }
-            return hop.replace(/^\$/, "").slice(0, 8);
-          })
-        : [];
+      let exitFingerprint: string | null = null;
+      const hops =
+        pathPart && !pathPart.includes("=") ? pathPart.split(",") : [];
+      if (hops.length > 0) {
+        const lastHop = hops[hops.length - 1];
+        const fpMatch = /^\$([0-9A-Fa-f]{40})/.exec(lastHop);
+        if (fpMatch) {
+          exitFingerprint = `$${fpMatch[1].toUpperCase()}`;
+        }
+      }
+      const relays = hops.map((hop) => {
+        const tildeIdx = hop.indexOf("~");
+        if (tildeIdx !== -1) {
+          return hop.slice(tildeIdx + 1);
+        }
+        return hop.replace(/^\$/, "").slice(0, 8);
+      });
       if (relays.length > 0) {
-        circuits.push({ id, status, relays });
+        circuits.push({ id, status, relays, exitFingerprint });
       }
     }
     return limit > 0 ? circuits.slice(0, limit) : circuits;
+  }
+
+  async setExcludedExits(fingerprints: string[]): Promise<void> {
+    if (fingerprints.length === 0) {
+      await this.sendCommand("RESETCONF ExcludeExitNodes");
+      return;
+    }
+    const clean = fingerprints.map(validateFingerprint);
+    await this.sendCommand(`SETCONF ExcludeExitNodes=${clean.join(",")}`);
   }
 
   async setExitCountry(countryCode: string): Promise<void> {

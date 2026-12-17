@@ -1,0 +1,21 @@
+{
+  "generatedAt": "2026-12-17T01:10:18.157Z",
+  "files": {
+    "tor/win32/tor.exe": {
+      "sha256": "67a4e82af0ff88e04d0cda06d185ce9f140001f182d485295f6e0442925abf43",
+      "size": 10258944
+    },
+    "tor/win32/pluggable_transports/lyrebird.exe": {
+      "sha256": "a4db7e0d98079297231b804dee9f530face815bc1127b19636a158eef77a417c",
+      "size": 19087360
+    },
+    "helper/win32/wintun.dll": {
+      "sha256": "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
+      "size": 427552
+    },
+    "helper/win32/anonsurf-helper.exe": {
+      "sha256": "7ae2bbdd714d7705b42086ae45543d6105bcdb178fba8d01cbf2f58e254f2b5c",
+      "size": 986112
+    }
+  }
+}
