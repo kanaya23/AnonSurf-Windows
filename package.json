@@ -1,0 +1,75 @@
+{
+  "name": "anonsurf",
+  "version": "2.0.0",
+  "description": "Portable Windows Tor system proxy desktop utility",
+  "main": "dist/main/index.js",
+  "author": "AnonSurf Contributors",
+  "license": "GPL-3.0-or-later",
+  "scripts": {
+    "dev": "npm run build:main && vite",
+    "build:main": "node scripts/build-main.mjs",
+    "build:renderer": "vite build",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.main.json --noEmit",
+    "build": "npm run typecheck && npm run build:main && npm run build:renderer",
+    "test": "vitest run",
+    "verify:ui": "node scripts/verify-ui.mjs",
+    "package:portable": "npm run build && electron-builder --win portable"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^33.3.1",
+    "electron-builder": "^25.1.8",
+    "esbuild": "^0.24.2",
+    "playwright-core": "^1.49.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.3",
+    "vitest": "^2.1.8"
+  },
+  "build": {
+    "appId": "org.anonsurf.desktop",
+    "productName": "AnonSurf",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/tor/win32",
+        "to": "tor/win32",
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "resources/icons",
+        "to": "icons",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "resources/icons/app.ico",
+      "signAndEditExecutable": false
+    },
+    "portable": {
+      "artifactName": "AnonSurf-${version}-portable.exe"
+    }
+  }
+}
