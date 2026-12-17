@@ -207,6 +207,13 @@ export class TorController extends EventEmitter {
 
         this.emit("log", { level, message: line });
 
+        if (!settled && line.includes("Managed proxy") && line.includes("failed at launch")) {
+          finishError(
+            new Error(`Pluggable transport failed to launch: ${line}`),
+          );
+          return;
+        }
+
         const parsed = parseBootstrapLine(line);
         if (parsed) {
           this.emit("bootstrap", parsed);

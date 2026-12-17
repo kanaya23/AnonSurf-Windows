@@ -66,7 +66,7 @@ describe("buildTorrc", () => {
     expect(torrc).toContain("Socks5ProxyPassword p1");
     expect(torrc).toContain("ExcludeExitNodes $AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
     expect(torrc).toContain("UseBridges 1");
-    expect(torrc).toContain("ClientTransportPlugin snowflake exec");
+    expect(torrc).toContain(`ClientTransportPlugin snowflake exec ${lyrebird.replace(/\\/g, "/")}`);
     expect(torrc).toContain("Bridge snowflake 192.0.2.3:80");
   });
 
@@ -132,7 +132,7 @@ describe("buildTorrc", () => {
     });
 
     expect(torrc).toContain("UseBridges 1");
-    expect(torrc).toContain(`ClientTransportPlugin obfs4,webtunnel exec "${lyrebird.replace(/\\/g, "/")}"`);
+    expect(torrc).toContain(`ClientTransportPlugin meek_lite,obfs2,obfs3,obfs4,scramblesuit,webtunnel,snowflake exec ${lyrebird.replace(/\\/g, "/")}`);
     expect(torrc).toContain("Bridge obfs4 192.0.2.1:443 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA cert=xyz iat-mode=0");
   });
 });

@@ -105,7 +105,7 @@ export function buildTorrc(options: TorrcOptions): string {
       lines.push("UseBridges 1");
       if (options.lyrebirdPath && fs.existsSync(options.lyrebirdPath)) {
         lines.push(
-          `ClientTransportPlugin snowflake exec "${toTorPath(options.lyrebirdPath)}"`,
+          `ClientTransportPlugin snowflake exec ${toTorPath(options.lyrebirdPath)}`,
         );
       }
       for (const b of sfBridges) {
@@ -118,7 +118,7 @@ export function buildTorrc(options: TorrcOptions): string {
       lines.push("UseBridges 1");
       if (options.lyrebirdPath && fs.existsSync(options.lyrebirdPath)) {
         lines.push(
-          `ClientTransportPlugin meek_lite,obfs2,obfs3,obfs4,scramblesuit,webtunnel exec "${toTorPath(options.lyrebirdPath)}"`,
+          `ClientTransportPlugin meek_lite,obfs2,obfs3,obfs4,scramblesuit,webtunnel exec ${toTorPath(options.lyrebirdPath)}`,
         );
       }
       for (const b of obfsBridges) {
@@ -135,7 +135,7 @@ export function buildTorrc(options: TorrcOptions): string {
       lines.push("UseBridges 1");
       if (options.lyrebirdPath && fs.existsSync(options.lyrebirdPath)) {
         lines.push(
-          `ClientTransportPlugin obfs4,webtunnel exec "${toTorPath(options.lyrebirdPath)}"`,
+          `ClientTransportPlugin meek_lite,obfs2,obfs3,obfs4,scramblesuit,webtunnel,snowflake exec ${toTorPath(options.lyrebirdPath)}`,
         );
       }
       for (const bridge of cleanBridges) {

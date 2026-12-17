@@ -266,7 +266,7 @@ async function main() {
       throw new Error("Tor via Rust uplink failed IsTor verification");
     }
 
-    console.log("\n=== TEST G: Bridge Config Verification & Preflight Checks ===");
+    console.log("\n=== TEST G: Live Bridge Pluggable Transport Launch & Preflight Checks ===");
     for (const mode of ["snowflake", "obfs4_builtin"] as const) {
       const stateV = path.join(tmpDataDir, `verify-${mode}`);
       fs.mkdirSync(stateV, { recursive: true });
@@ -285,6 +285,53 @@ async function main() {
         throw new Error(`${mode} torrc failed verify-config: ${res.stderr || res.stdout}`);
       }
       console.log(`tor.exe --verify-config (${mode}): VALID`);
+
+      // Also verify tor.exe actually launches lyrebird.exe (conn_done_pt) rather than CreateProcessA failure
+      await new Promise<void>((resolve, reject) => {
+        const ptProc = spawn(torPaths.torBinaryPath, ["-f", "-"], {
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+        });
+        let settled = false;
+        let out = "";
+        const timer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            ptProc.kill("SIGKILL");
+            reject(new Error(`${mode} pluggable transport did not reach conn_done_pt within 12s:\n${out}`));
+          }
+        }, 12_000);
+        const onData = (chunk: Buffer) => {
+          out += chunk.toString("utf8");
+          if (out.includes("Managed proxy") && out.includes("failed at launch")) {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              ptProc.kill("SIGKILL");
+              reject(new Error(`${mode} pluggable transport failed at launch:\n${out}`));
+            }
+          } else if (out.includes("conn_done_pt") || out.includes("Bootstrapped 100%")) {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              ptProc.kill("SIGKILL");
+              console.log(`tor.exe + lyrebird.exe (${mode}): PT CONNECTED`);
+              resolve();
+            }
+          }
+        };
+        ptProc.stdout?.on("data", onData);
+        ptProc.stderr?.on("data", onData);
+        ptProc.once("exit", (code) => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(new Error(`${mode} tor exited (${code}) before PT connected:\n${out}`));
+          }
+        });
+        ptProc.stdin?.write(torrc);
+        ptProc.stdin?.end();
+      });
     }
 
     const manifestRes = verifyBinaryManifest(
