@@ -14,7 +14,7 @@ Standalone portable Windows desktop application that routes either full-system t
 
 ## Running the Portable Build
 
-1. Download or build `release/AnonSurf-3.0.0-portable.exe`.
+1. Download `AnonSurf-3.0.0-portable.exe` from the [GitHub Releases](https://github.com/kanaya23/AnonSurf-Windows/releases/latest) page (or build locally below).
 2. Double-click `AnonSurf-3.0.0-portable.exe`.
 3. Select **Full-System** (requests UAC elevation for the Wintun/WFP helper) or **Proxy Only** in **Settings**, then click **Connect to Tor**.
 4. Click **Disconnect** (or press `Ctrl+Shift+X` while connected, or choose **Quit & Disconnect** from the system tray) to tear down the tunnel and restore network settings.
